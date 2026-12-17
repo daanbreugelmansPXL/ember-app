@@ -26,13 +26,13 @@ export function LoginScreen({ onLogin, isLoggingIn, error }) {
           </div>
 
           <p className="text-xs font-semibold uppercase tracking-[0.25em] text-amber-400/80">
-            Phase 1 · Tasks &amp; Calendar Sync
+            Dynamic Quest Radar
           </p>
           <h1 className="mt-2 text-3xl font-bold tracking-tight text-slate-100">
             EMBER
           </h1>
           <p className="mt-2.5 max-w-xs text-sm leading-relaxed text-slate-400">
-            Light the fire. Every finished task counts. Connect your Google account to sync with your calendar.
+            Turn open time into steady progress. Sign in with Google to manage your quests and focus radar.
           </p>
         </div>
 
@@ -59,7 +59,7 @@ export function LoginScreen({ onLogin, isLoggingIn, error }) {
 
           <div className="flex items-center justify-center gap-2 text-xs text-slate-500">
             <ShieldCheck className="h-3.5 w-3.5 text-slate-400" />
-            <span>One-way sync to your primary Google Calendar</span>
+            <span>Smart focus radar &amp; deadline sync with Google Calendar</span>
           </div>
         </div>
       </section>

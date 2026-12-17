@@ -1,13 +1,20 @@
 import {
+  Timestamp,
   addDoc,
   collection,
   doc,
+  getDocs,
+  limit,
   onSnapshot,
+  orderBy,
+  query,
   serverTimestamp,
   updateDoc,
+  where,
   writeBatch,
 } from "firebase/firestore";
-import { db } from "../firebase";
+import { db } from "../firebase.js";
+import { normalizePriority } from "../utils/schedule.js";
 
 export { serverTimestamp };
 
@@ -25,7 +32,13 @@ function resolveTimestampMs(value) {
   return null;
 }
 
-function normalizeTaskDoc(docSnap) {
+export function normalizeTrackedMinutes(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return Math.min(100000, Math.round(num));
+}
+
+export function normalizeTaskDoc(docSnap) {
   const data = docSnap.data({ serverTimestamps: "estimate" }) || {};
   const createdAtMs = resolveTimestampMs(data.createdAt) ?? 0;
   const completedAtMs = resolveTimestampMs(data.completedAt);
@@ -34,21 +47,16 @@ function normalizeTaskDoc(docSnap) {
     id: docSnap.id,
     title: data.title || "",
     notes: typeof data.notes === "string" ? data.notes : "",
-    category: data.category || "Studie",
+    category: typeof data.category === "string" ? data.category.trim() : "",
     size: data.size || "M",
-    workDate: data.workDate || null,
-    timeBlock: data.timeBlock || null,
-    order: typeof data.order === "number" ? data.order : 0,
-    durationOverride:
-      typeof data.durationOverride === "number" ? data.durationOverride : null,
+    priority: normalizePriority(data.priority),
     deadline: data.deadline || null,
     parentId: data.parentId || null,
-    calendarPrefix:
-      typeof data.calendarPrefix === "string" ? data.calendarPrefix : null,
     completed: Boolean(data.completed),
     completedAt: data.completedAt || null,
     completedAtMs,
-    shiftCount: typeof data.shiftCount === "number" ? data.shiftCount : 0,
+    usedIgnition: Boolean(data.usedIgnition),
+    trackedMinutes: normalizeTrackedMinutes(data.trackedMinutes),
     calendarWorkEventId: data.calendarWorkEventId || null,
     calendarDeadlineEventId: data.calendarDeadlineEventId || null,
     createdAt: data.createdAt || null,
@@ -56,12 +64,12 @@ function normalizeTaskDoc(docSnap) {
   };
 }
 
-export function subscribeToTasks(uid, onTasks, onError) {
+export function subscribeToActiveTasks(uid, onTasks, onError) {
   if (!uid) return () => {};
-  const colRef = getTasksCollection(uid);
+  const q = query(getTasksCollection(uid), where("completed", "==", false));
 
   return onSnapshot(
-    colRef,
+    q,
     (snapshot) => {
       const tasks = snapshot.docs.map(normalizeTaskDoc);
       onTasks(tasks);
@@ -74,29 +82,41 @@ export function subscribeToTasks(uid, onTasks, onError) {
   );
 }
 
+export async function fetchRecentCompletedTasks(
+  uid,
+  days = 30,
+  options = {}
+) {
+  if (!uid) return [];
+  const { maxResults = 200, nowMs = Date.now() } = options;
+  const safeDays = Math.max(1, Math.round(Number(days) || 30));
+  const safeLimit = Math.max(1, Math.min(500, Math.round(Number(maxResults) || 200)));
+  const cutoffTs = Timestamp.fromMillis(nowMs - safeDays * 86400000);
+
+  const q = query(
+    getTasksCollection(uid),
+    where("completedAt", ">=", cutoffTs),
+    orderBy("completedAt", "desc"),
+    limit(safeLimit)
+  );
+
+  const snapshot = await getDocs(q);
+  return snapshot.docs.map(normalizeTaskDoc).filter((task) => task.completed);
+}
+
 export async function createTaskDoc(uid, data) {
-  const isSubtask = Boolean(data.parentId);
   const payload = {
     title: data.title.trim(),
     notes: typeof data.notes === "string" ? data.notes.trim() : "",
-    category: data.category,
-    size: data.size,
-    workDate: data.workDate || null,
-    timeBlock: data.timeBlock || null,
-    order: typeof data.order === "number" ? data.order : 0,
-    durationOverride:
-      typeof data.durationOverride === "number" ? data.durationOverride : null,
+    category: typeof data.category === "string" ? data.category.trim() : "",
+    size: data.size || "M",
+    priority: normalizePriority(data.priority),
     deadline: data.deadline || null,
     parentId: data.parentId || null,
-    calendarPrefix: isSubtask
-      ? typeof data.calendarPrefix === "string"
-        ? data.calendarPrefix.trim()
-        : ""
-      : null,
     completed: false,
     completedAt: null,
-    shiftCount: 0,
-    calendarWorkEventId: null,
+    usedIgnition: Boolean(data.usedIgnition),
+    trackedMinutes: normalizeTrackedMinutes(data.trackedMinutes),
     calendarDeadlineEventId: null,
     createdAt: serverTimestamp(),
   };
@@ -106,6 +126,7 @@ export async function createTaskDoc(uid, data) {
   return {
     ...payload,
     id: docRef.id,
+    calendarWorkEventId: null,
     completedAtMs: null,
     createdAtMs: Date.now(),
   };
@@ -149,30 +170,20 @@ export async function batchRestoreTasks(uid, taskSnapshots) {
     const batch = writeBatch(db);
     for (const snap of taskSnapshots.slice(i, i + chunkSize)) {
       const taskRef = doc(db, "users", uid, "tasks", snap.id);
-      const isSubtask = Boolean(snap.parentId);
       const payload = {
         title: snap.title || "",
         notes: typeof snap.notes === "string" ? snap.notes : "",
-        category: snap.category || "Studie",
+        category: typeof snap.category === "string" ? snap.category : "",
         size: snap.size || "M",
-        workDate: snap.workDate || null,
-        timeBlock: snap.timeBlock || null,
-        order: typeof snap.order === "number" ? snap.order : 0,
-        durationOverride:
-          typeof snap.durationOverride === "number"
-            ? snap.durationOverride
-            : null,
+        priority: normalizePriority(snap.priority),
         deadline: snap.deadline || null,
         parentId: snap.parentId || null,
-        calendarPrefix: isSubtask
-          ? typeof snap.calendarPrefix === "string"
-            ? snap.calendarPrefix
-            : null
-          : null,
         completed: Boolean(snap.completed),
-        completedAt: snap.completed ? snap.completedAt || serverTimestamp() : null,
-        shiftCount: typeof snap.shiftCount === "number" ? snap.shiftCount : 0,
-        calendarWorkEventId: null,
+        completedAt: snap.completed
+          ? snap.completedAt || serverTimestamp()
+          : null,
+        usedIgnition: Boolean(snap.usedIgnition),
+        trackedMinutes: normalizeTrackedMinutes(snap.trackedMinutes),
         calendarDeadlineEventId: null,
         createdAt: snap.createdAt || serverTimestamp(),
       };

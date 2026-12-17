@@ -1,22 +1,22 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Calendar, Clock, Flag, RotateCcw, Trash2, X } from "lucide-react";
+import { Calendar, ChevronDown, ChevronUp, Flag, Trash2, X } from "lucide-react";
 import {
+  PRIORITY_LABELS,
   SIZE_DURATIONS,
+  TASK_PRIORITIES,
   TASK_SIZES,
-  TIME_BLOCKS,
-  TIME_BLOCK_ORDER,
-  addDaysToDateString,
   formatDurationLabel,
-  getShortParentPrefix,
-  getTaskDuration,
-  getTodayDateString,
+  formatShortDate,
+  normalizePriority,
 } from "../utils/schedule";
 import { DEFAULT_USER_SETTINGS } from "../services/userSettings";
+import { formatCalendarDuration } from "../services/googleCalendar";
 
 export function TaskModal({
   editingTask,
   parentTask,
-  allTasks,
+  hasSubtasks = false,
+  remainingSubtaskMinutes = null,
   categories = DEFAULT_USER_SETTINGS.categories,
   onClose,
   onSave,
@@ -26,17 +26,7 @@ export function TaskModal({
   const isEditing = Boolean(editingTask);
   const isSubtask = Boolean(parentTask || editingTask?.parentId);
   const titleInputRef = useRef(null);
-  const frozenBlockUsageRef = useRef(null);
 
-  const [title, setTitle] = useState(() => editingTask?.title || "");
-  const [notes, setNotes] = useState(() => editingTask?.notes || "");
-  const [calendarPrefix, setCalendarPrefix] = useState(() => {
-    if (!isSubtask) return "";
-    if (isEditing && typeof editingTask?.calendarPrefix === "string") {
-      return editingTask.calendarPrefix;
-    }
-    return getShortParentPrefix(parentTask?.title || "", 3);
-  });
   const availableCategories = useMemo(() => {
     const base =
       Array.isArray(categories) && categories.length > 0
@@ -49,19 +39,27 @@ export function TaskModal({
     return base;
   }, [categories, editingTask?.category, parentTask?.category]);
 
+  const [title, setTitle] = useState(() => editingTask?.title || "");
+  const [size, setSize] = useState(() => {
+    if (editingTask?.size && TASK_SIZES.includes(editingTask.size)) {
+      return editingTask.size;
+    }
+    return editingTask?.size === "XL" ? "L" : "M";
+  });
   const [category, setCategory] = useState(
     () =>
       editingTask?.category ||
       parentTask?.category ||
-      categories[0] ||
-      "Studie"
+      availableCategories[0] ||
+      ""
   );
-  const [size, setSize] = useState(() => editingTask?.size || "M");
-  const [workDate, setWorkDate] = useState(() => editingTask?.workDate || "");
-  const [timeBlock, setTimeBlock] = useState(() => editingTask?.timeBlock || "");
+  const [priority, setPriority] = useState(() =>
+    normalizePriority(editingTask?.priority)
+  );
   const [deadline, setDeadline] = useState(() => editingTask?.deadline || "");
-  const [durationOverride, setDurationOverride] = useState(
-    () => editingTask?.durationOverride ?? null
+  const [notes, setNotes] = useState(() => editingTask?.notes || "");
+  const [showOptional, setShowOptional] = useState(() =>
+    Boolean(editingTask?.deadline || editingTask?.notes)
   );
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [validationError, setValidationError] = useState("");
@@ -70,84 +68,12 @@ export function TaskModal({
     titleInputRef.current?.focus();
   }, []);
 
-  const todayStr = useMemo(() => getTodayDateString(), []);
-  const tomorrowStr = useMemo(() => addDaysToDateString(todayStr, 1), [todayStr]);
-
-  const handleSizeChange = (nextSize) => {
-    setSize(nextSize);
-    setDurationOverride(null);
-  };
-
-  const handleWorkDateChange = (nextDate) => {
-    setWorkDate(nextDate);
-    if (nextDate && !timeBlock) {
-      setTimeBlock("voormiddag");
-    }
-    if (!nextDate) {
-      setTimeBlock("");
-    }
-    setDurationOverride(null);
-  };
-
-  const handleTimeBlockChange = (nextBlockId) => {
-    if (timeBlock === nextBlockId) {
-      setTimeBlock("");
-      setWorkDate("");
-    } else {
-      setTimeBlock(nextBlockId);
-      if (!workDate) {
-        setWorkDate(todayStr);
-      }
-    }
-    setDurationOverride(null);
-  };
-
-  const clearWorkMoment = () => {
-    setWorkDate("");
-    setTimeBlock("");
-    setDurationOverride(null);
-  };
-
-  const computedBlockUsage = useMemo(() => {
-    if (!workDate || !timeBlock) return null;
-    const block = TIME_BLOCKS[timeBlock];
-    if (!block) return null;
-
-    const existingMinutes = allTasks
-      .filter(
-        (t) =>
-          !t.completed &&
-          t.id !== editingTask?.id &&
-          t.workDate === workDate &&
-          t.timeBlock === timeBlock
-      )
-      .reduce((sum, t) => sum + getTaskDuration(t), 0);
-
-    const currentTaskMinutes =
-      typeof durationOverride === "number" && durationOverride >= 15
-        ? durationOverride
-        : SIZE_DURATIONS[size];
-
-    const totalAfter = existingMinutes + currentTaskMinutes;
-    return {
-      block,
-      existingMinutes,
-      currentTaskMinutes,
-      totalAfter,
-      overflows: totalAfter > block.durationMin,
-    };
-  }, [allTasks, durationOverride, editingTask?.id, size, timeBlock, workDate]);
-
-  if (!isSaving) {
-    frozenBlockUsageRef.current = computedBlockUsage;
-  }
-  const blockUsage = isSaving ? frozenBlockUsageRef.current : computedBlockUsage;
-
-  const calendarPreview = useMemo(() => {
-    const cleanTitle = title.trim() || "Subtask title";
-    const cleanPrefix = calendarPrefix.trim();
-    return cleanPrefix ? `[ ] ${cleanPrefix}: ${cleanTitle}` : `[ ] ${cleanTitle}`;
-  }, [calendarPrefix, title]);
+  const effectiveCalendarMins =
+    hasSubtasks && typeof remainingSubtaskMinutes === "number"
+      ? remainingSubtaskMinutes
+      : (SIZE_DURATIONS[size] ?? 60);
+  const calDurationTag = formatCalendarDuration(effectiveCalendarMins);
+  const calPrefixPreview = calDurationTag ? `!${calDurationTag}` : "!";
 
   const handleSubmit = (event) => {
     event.preventDefault();
@@ -163,14 +89,11 @@ export function TaskModal({
     setValidationError("");
     onSave({
       title: trimmed,
-      notes: notes.trim(),
-      calendarPrefix: isSubtask ? calendarPrefix.trim() : null,
-      category,
       size,
-      workDate: workDate && timeBlock ? workDate : null,
-      timeBlock: workDate && timeBlock ? timeBlock : null,
+      category,
+      priority,
       deadline: deadline || null,
-      durationOverride,
+      notes: notes.trim(),
       parentId: editingTask ? editingTask.parentId : parentTask?.id || null,
     });
   };
@@ -210,7 +133,8 @@ export function TaskModal({
             </h2>
             {parentTask && (
               <p className="mt-0.5 text-xs text-amber-300/80">
-                Subtask under: <span className="font-medium">{parentTask.title}</span>
+                Subtask under:{" "}
+                <span className="font-medium">{parentTask.title}</span>
               </p>
             )}
           </div>
@@ -250,59 +174,43 @@ export function TaskModal({
             )}
           </div>
 
-          {/* Notes */}
+          {/* Size */}
           <div>
-            <label
-              htmlFor="task-notes-input"
-              className="block text-xs font-medium uppercase tracking-wider text-slate-400"
-            >
-              Notes (optional)
-            </label>
-            <textarea
-              id="task-notes-input"
-              rows={2}
-              value={notes}
-              onChange={(e) => setNotes(e.target.value)}
-              placeholder="Short context or details so the title stays concise..."
-              maxLength={500}
-              className="mt-1.5 w-full resize-none rounded-md border border-slate-700/80 bg-[#080b11] px-3.5 py-2 text-xs leading-relaxed text-slate-100 placeholder:text-slate-500 focus:border-orange-500/70 focus:outline-none focus:ring-1 focus:ring-orange-500/40"
-            />
-          </div>
-
-          {/* Subtask Calendar Prefix */}
-          {isSubtask && (
-            <div className="rounded-md border border-slate-800/90 bg-[#090d15] px-3.5 py-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <label
-                  htmlFor="task-prefix-input"
-                  className="text-[11px] font-medium uppercase tracking-wider text-slate-400"
-                >
-                  Calendar prefix (optional)
-                </label>
-                {calendarPrefix && (
-                  <button
-                    type="button"
-                    onClick={() => setCalendarPrefix("")}
-                    className="cursor-pointer text-[11px] text-slate-400 hover:text-orange-300"
-                  >
-                    Clear
-                  </button>
-                )}
-              </div>
-              <input
-                id="task-prefix-input"
-                type="text"
-                value={calendarPrefix}
-                onChange={(e) => setCalendarPrefix(e.target.value)}
-                placeholder="No prefix"
-                maxLength={60}
-                className="mt-1.5 w-full rounded-md border border-slate-700/80 bg-[#080b11] px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-orange-500/70 focus:outline-none"
-              />
-              <p className="mt-1.5 truncate text-[11px] text-slate-500">
-                Calendar preview: <span className="text-slate-300">{calendarPreview}</span>
-              </p>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="block text-xs font-medium uppercase tracking-wider text-slate-400">
+                Size &amp; Duration
+              </span>
+              {hasSubtasks && (
+                <span className="text-[11px] font-medium text-amber-300/85">
+                  Auto-calculated from remaining subtasks
+                </span>
+              )}
             </div>
-          )}
+            <div className="mt-1.5 grid grid-cols-4 gap-2">
+              {TASK_SIZES.map((sz) => {
+                const active = size === sz;
+                const mins = SIZE_DURATIONS[sz];
+                return (
+                  <button
+                    key={sz}
+                    type="button"
+                    onClick={() => setSize(sz)}
+                    aria-pressed={active}
+                    className={`flex min-h-[42px] cursor-pointer flex-col items-center justify-center rounded-md border px-2 py-1.5 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-orange-400 ${
+                      active
+                        ? "border-orange-500/60 bg-orange-500/15 text-orange-200"
+                        : "border-slate-800 bg-[#101622] text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                    }`}
+                  >
+                    <span className="text-xs font-bold">{sz}</span>
+                    <span className="text-[10px] opacity-75">
+                      {formatDurationLabel(mins)}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
 
           {/* Category */}
           <div>
@@ -331,177 +239,129 @@ export function TaskModal({
             </div>
           </div>
 
-          {/* Size */}
+          {/* Priority */}
           <div>
-            <div className="flex items-center justify-between">
-              <span className="block text-xs font-medium uppercase tracking-wider text-slate-400">
-                Size &amp; Duration
-              </span>
-              {typeof durationOverride === "number" && (
-                <button
-                  type="button"
-                  onClick={() => setDurationOverride(null)}
-                  className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-amber-300 hover:text-amber-200"
-                >
-                  <RotateCcw className="h-3 w-3" />
-                  <span>Reset auto-fit ({durationOverride}m)</span>
-                </button>
-              )}
-            </div>
-
-            <div className="mt-1.5 grid grid-cols-5 gap-2">
-              {TASK_SIZES.map((sz) => {
-                const active = size === sz;
-                const mins = SIZE_DURATIONS[sz];
+            <span className="block text-xs font-medium uppercase tracking-wider text-slate-400">
+              Priority
+            </span>
+            <div className="mt-1.5 grid grid-cols-3 gap-2">
+              {TASK_PRIORITIES.map((prio) => {
+                const active = priority === prio;
+                const activeStyle =
+                  prio === "high"
+                    ? "border-red-500/55 bg-red-500/15 text-red-200"
+                    : prio === "low"
+                      ? "border-slate-600 bg-slate-800/80 text-slate-200"
+                      : "border-orange-500/60 bg-orange-500/15 text-orange-200";
                 return (
                   <button
-                    key={sz}
+                    key={prio}
                     type="button"
-                    onClick={() => handleSizeChange(sz)}
+                    onClick={() => setPriority(prio)}
                     aria-pressed={active}
-                    className={`flex min-h-[42px] cursor-pointer flex-col items-center justify-center rounded-md border px-2 py-1.5 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-orange-400 ${
+                    className={`min-h-[36px] cursor-pointer rounded-md border px-3 py-1.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-orange-400 ${
                       active
-                        ? "border-orange-500/60 bg-orange-500/15 text-orange-200"
+                        ? activeStyle
                         : "border-slate-800 bg-[#101622] text-slate-400 hover:border-slate-700 hover:text-slate-200"
                     }`}
                   >
-                    <span className="text-xs font-bold">{sz}</span>
-                    <span className="text-[10px] opacity-75">
-                      {formatDurationLabel(mins)}
-                    </span>
+                    {PRIORITY_LABELS[prio]}
                   </button>
                 );
               })}
             </div>
           </div>
 
-          {/* Work Block (Work Date + Time Block) */}
-          <div className="rounded-md border border-slate-800/90 bg-[#090d15] p-3.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 text-xs font-medium uppercase tracking-wider text-slate-300">
-                <Clock className="h-3.5 w-3.5 text-orange-400" />
-                <span>Work Block (optional)</span>
-              </span>
-              {(workDate || timeBlock) && (
-                <button
-                  type="button"
-                  onClick={clearWorkMoment}
-                  className="cursor-pointer text-[11px] font-medium text-slate-400 hover:text-orange-300"
-                >
-                  Clear
-                </button>
-              )}
-            </div>
-
-            <div className="mt-2.5 flex flex-wrap items-center gap-2">
-              <input
-                type="date"
-                aria-label="Work date"
-                value={workDate}
-                onChange={(e) => handleWorkDateChange(e.target.value)}
-                className="min-h-[36px] flex-1 rounded-md border border-slate-700/80 bg-[#080b11] px-3 py-1.5 text-xs text-slate-100 focus:border-orange-500/70 focus:outline-none"
-              />
-              <button
-                type="button"
-                onClick={() => handleWorkDateChange(todayStr)}
-                className={`min-h-[36px] cursor-pointer rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
-                  workDate === todayStr
-                    ? "border-orange-500/50 bg-orange-500/15 text-orange-200"
-                    : "border-slate-800 bg-[#101622] text-slate-300 hover:border-slate-700"
-                }`}
-              >
-                Today
-              </button>
-              <button
-                type="button"
-                onClick={() => handleWorkDateChange(tomorrowStr)}
-                className={`min-h-[36px] cursor-pointer rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
-                  workDate === tomorrowStr
-                    ? "border-orange-500/50 bg-orange-500/15 text-orange-200"
-                    : "border-slate-800 bg-[#101622] text-slate-300 hover:border-slate-700"
-                }`}
-              >
-                Tomorrow
-              </button>
-            </div>
-
-            <div className="mt-2.5 grid grid-cols-2 gap-2">
-              {TIME_BLOCK_ORDER.map((blockId) => {
-                const block = TIME_BLOCKS[blockId];
-                const active = timeBlock === blockId;
-                return (
-                  <button
-                    key={blockId}
-                    type="button"
-                    onClick={() => handleTimeBlockChange(blockId)}
-                    aria-pressed={active}
-                    className={`flex min-h-[42px] cursor-pointer flex-col items-start justify-center rounded-md border px-3 py-1.5 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-orange-400 ${
-                      active
-                        ? "border-orange-500/60 bg-orange-500/15 text-orange-200"
-                        : "border-slate-800 bg-[#101622] text-slate-400 hover:border-slate-700 hover:text-slate-200"
-                    }`}
-                  >
-                    <span className="text-xs font-semibold">{block.label}</span>
-                    <span className="text-[10px] opacity-75">
-                      {block.rangeLabel}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-
-            {blockUsage && (
-              <div
-                className={`mt-2.5 flex items-center justify-between rounded border px-2.5 py-1.5 text-[11px] ${
-                  blockUsage.overflows
-                    ? "border-amber-500/40 bg-amber-500/10 text-amber-200"
-                    : "border-slate-800 bg-[#0c111b] text-slate-400"
-                }`}
-              >
-                <span>
-                  {blockUsage.block.label}: {blockUsage.totalAfter} /{" "}
-                  {blockUsage.block.durationMin} min used
-                </span>
-                {blockUsage.overflows && (
-                  <span className="font-semibold text-amber-300">
-                    Exceeds block
+          {/* Compact Toggle: + Deadline & notes */}
+          <div className="rounded-md border border-slate-800/90 bg-[#090d15]">
+            <button
+              type="button"
+              onClick={() => setShowOptional((prev) => !prev)}
+              aria-expanded={showOptional}
+              className="flex w-full cursor-pointer items-center justify-between px-3.5 py-2.5 text-left text-xs font-medium text-slate-300 transition-colors hover:text-orange-200"
+            >
+              <span className="inline-flex items-center gap-2">
+                <Flag className="h-3.5 w-3.5 text-red-400/85" />
+                <span>+ Deadline &amp; notes</span>
+                {(deadline || notes.trim()) && !showOptional && (
+                  <span className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-200">
+                    {deadline ? formatShortDate(deadline) : "Notes set"}
                   </span>
                 )}
+              </span>
+              {showOptional ? (
+                <ChevronUp className="h-4 w-4 text-slate-400" />
+              ) : (
+                <ChevronDown className="h-4 w-4 text-slate-400" />
+              )}
+            </button>
+
+            {showOptional && (
+              <div className="space-y-3.5 border-t border-slate-800/80 p-3.5">
+                {/* Hard Deadline */}
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="task-deadline-input"
+                      className="text-[11px] font-medium uppercase tracking-wider text-slate-400"
+                    >
+                      Hard Deadline (optional)
+                    </label>
+                    {deadline && (
+                      <button
+                        type="button"
+                        onClick={() => setDeadline("")}
+                        className="cursor-pointer text-[11px] font-medium text-slate-400 hover:text-orange-300"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="mt-1.5 flex items-center gap-2">
+                    <Calendar className="h-4 w-4 shrink-0 text-slate-500" />
+                    <input
+                      id="task-deadline-input"
+                      type="date"
+                      value={deadline}
+                      onChange={(e) => setDeadline(e.target.value)}
+                      className="min-h-[36px] flex-1 rounded-md border border-slate-700/80 bg-[#080b11] px-3 py-1.5 text-xs text-slate-100 focus:border-orange-500/70 focus:outline-none"
+                    />
+                  </div>
+
+                  {isSubtask && parentTask?.deadline && (
+                    <p className="mt-1.5 text-[11px] text-amber-300/85">
+                      Optional — parent deadline is{" "}
+                      {formatShortDate(parentTask.deadline)}
+                    </p>
+                  )}
+
+                  <p className="mt-1 text-[11px] text-slate-500">
+                    Synced to Google Calendar as an all-day &quot;{calPrefixPreview}{" "}
+                    Title&quot; event.
+                  </p>
+                </div>
+
+                {/* Notes */}
+                <div>
+                  <label
+                    htmlFor="task-notes-input"
+                    className="block text-[11px] font-medium uppercase tracking-wider text-slate-400"
+                  >
+                    Notes (optional)
+                  </label>
+                  <textarea
+                    id="task-notes-input"
+                    rows={2}
+                    value={notes}
+                    onChange={(e) => setNotes(e.target.value)}
+                    placeholder="Details synced only to the event description..."
+                    maxLength={500}
+                    className="mt-1.5 w-full resize-none rounded-md border border-slate-700/80 bg-[#080b11] px-3.5 py-2 text-xs leading-relaxed text-slate-100 placeholder:text-slate-500 focus:border-orange-500/70 focus:outline-none focus:ring-1 focus:ring-orange-500/40"
+                  />
+                </div>
               </div>
             )}
-          </div>
-
-          {/* Hard Deadline */}
-          <div className="rounded-md border border-slate-800/90 bg-[#090d15] p-3.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 text-xs font-medium uppercase tracking-wider text-slate-300">
-                <Flag className="h-3.5 w-3.5 text-red-400" />
-                <span>Hard Deadline (optional)</span>
-              </span>
-              {deadline && (
-                <button
-                  type="button"
-                  onClick={() => setDeadline("")}
-                  className="cursor-pointer text-[11px] font-medium text-slate-400 hover:text-orange-300"
-                >
-                  Clear
-                </button>
-              )}
-            </div>
-
-            <div className="mt-2.5 flex items-center gap-2">
-              <Calendar className="h-4 w-4 shrink-0 text-slate-500" />
-              <input
-                type="date"
-                aria-label="Hard deadline"
-                value={deadline}
-                onChange={(e) => setDeadline(e.target.value)}
-                className="min-h-[36px] flex-1 rounded-md border border-slate-700/80 bg-[#080b11] px-3 py-1.5 text-xs text-slate-100 focus:border-orange-500/70 focus:outline-none"
-              />
-            </div>
-            <p className="mt-1.5 text-[11px] text-slate-500">
-              Synced to Google Calendar as an all-day &quot;[!] (Size) Title&quot; event.
-            </p>
           </div>
 
           {/* Footer actions */}

@@ -1,19 +1,22 @@
 import {
   SIZE_DURATIONS,
   addDaysToDateString,
+  formatHoursSigned,
   formatMinutes,
+  formatShortDate,
+  resolveTimeZone,
 } from "./schedule.js";
 
-const DEFAULT_TIME_ZONE = "Europe/Brussels";
 const TIME_PATTERN = /^(?:([01]\d|2[0-3]):([0-5]\d)|24:00)$/;
 const formatterCache = new Map();
 
 function getZonedFormatter(timeZone) {
-  if (!formatterCache.has(timeZone)) {
+  const tz = resolveTimeZone(timeZone);
+  if (!formatterCache.has(tz)) {
     formatterCache.set(
-      timeZone,
+      tz,
       new Intl.DateTimeFormat("en-US", {
-        timeZone,
+        timeZone: tz,
         year: "numeric",
         month: "2-digit",
         day: "2-digit",
@@ -24,7 +27,7 @@ function getZonedFormatter(timeZone) {
       })
     );
   }
-  return formatterCache.get(timeZone);
+  return formatterCache.get(tz);
 }
 
 function pad2(num) {
@@ -43,38 +46,42 @@ export function ceilToQuarterHour(exactMinutes) {
   return Math.ceil(exactMinutes / 15) * 15;
 }
 
-export function getZonedDateParts(date = new Date(), timeZone = DEFAULT_TIME_ZONE) {
-  const parts = getZonedFormatter(timeZone).formatToParts(date);
+export function getZonedDateParts(date = new Date(), timeZone) {
+  const tz = resolveTimeZone(timeZone);
+  const parts = getZonedFormatter(tz).formatToParts(date);
   const map = {};
   for (const part of parts) {
     if (part.type !== "literal") {
       map[part.type] = Number(part.value);
     }
   }
+  const hours = map.hour === 24 ? 0 : map.hour;
   const dateStr = `${map.year}-${pad2(map.month)}-${pad2(map.day)}`;
-  const exactMinutes = map.hour * 60 + map.minute + map.second / 60;
+  const exactMinutes = hours * 60 + map.minute + map.second / 60;
   return {
     dateStr,
-    hours: map.hour,
+    hours,
     minutes: map.minute,
     seconds: map.second,
     exactMinutes,
   };
 }
 
-function getZoneOffsetMinutes(utcMs, timeZone = DEFAULT_TIME_ZONE) {
-  const parts = getZonedFormatter(timeZone).formatToParts(new Date(utcMs));
+function getZoneOffsetMinutes(utcMs, timeZone) {
+  const tz = resolveTimeZone(timeZone);
+  const parts = getZonedFormatter(tz).formatToParts(new Date(utcMs));
   const map = {};
   for (const part of parts) {
     if (part.type !== "literal") {
       map[part.type] = Number(part.value);
     }
   }
+  const hour = map.hour === 24 ? 0 : map.hour;
   const asUtcMs = Date.UTC(
     map.year,
     map.month - 1,
     map.day,
-    map.hour,
+    hour,
     map.minute,
     map.second
   );
@@ -84,8 +91,9 @@ function getZoneOffsetMinutes(utcMs, timeZone = DEFAULT_TIME_ZONE) {
 export function zonedLocalToUtcMs(
   dateStr,
   minutesFromMidnight,
-  timeZone = DEFAULT_TIME_ZONE
+  timeZone
 ) {
+  const tz = resolveTimeZone(timeZone);
   const dayOffset = Math.floor(minutesFromMidnight / 1440);
   const effectiveDate =
     dayOffset !== 0 ? addDaysToDateString(dateStr, dayOffset) : dateStr;
@@ -95,9 +103,9 @@ export function zonedLocalToUtcMs(
 
   const [y, m, d] = effectiveDate.split("-").map(Number);
   const localAsUtcMs = Date.UTC(y, m - 1, d, hours, minutes, 0);
-  const firstOffset = getZoneOffsetMinutes(localAsUtcMs, timeZone);
+  const firstOffset = getZoneOffsetMinutes(localAsUtcMs, tz);
   const refinedUtcMs = localAsUtcMs - firstOffset * 60000;
-  const exactOffset = getZoneOffsetMinutes(refinedUtcMs, timeZone);
+  const exactOffset = getZoneOffsetMinutes(refinedUtcMs, tz);
   return localAsUtcMs - exactOffset * 60000;
 }
 
@@ -145,6 +153,53 @@ export function mergeIntervals(intervals) {
     }
   }
   return merged;
+}
+
+function mergeLabeledIntervals(intervals) {
+  if (!Array.isArray(intervals) || intervals.length === 0) return [];
+
+  const valid = intervals
+    .filter(
+      (item) =>
+        item &&
+        Number.isFinite(item.startMin) &&
+        Number.isFinite(item.endMin) &&
+        item.endMin > item.startMin
+    )
+    .map((item) => ({
+      startMin: item.startMin,
+      endMin: item.endMin,
+      labels: item.label ? [item.label] : [],
+    }))
+    .sort((a, b) => a.startMin - b.startMin || a.endMin - b.endMin);
+
+  if (valid.length === 0) return [];
+
+  const merged = [valid[0]];
+  for (let i = 1; i < valid.length; i++) {
+    const current = valid[i];
+    const last = merged[merged.length - 1];
+    if (current.startMin <= last.endMin) {
+      last.endMin = Math.max(last.endMin, current.endMin);
+      for (const lbl of current.labels) {
+        if (lbl && !last.labels.includes(lbl)) {
+          last.labels.push(lbl);
+        }
+      }
+    } else {
+      merged.push(current);
+    }
+  }
+
+  return merged.map((item) => ({
+    startMin: item.startMin,
+    endMin: item.endMin,
+    startLabel: formatMinutes(item.startMin),
+    endLabel: formatMinutes(item.endMin),
+    durationMinutes: item.endMin - item.startMin,
+    labels: item.labels,
+    label: item.labels.join(" · "),
+  }));
 }
 
 function deductDurationFromFreeSlots(freeSlots, durationMinutes) {
@@ -209,19 +264,21 @@ export function computeDailyAvailability({
   simulatedBlocks = [],
   now = new Date(),
   days = 14,
-  timeZone = DEFAULT_TIME_ZONE,
+  timeZone,
 } = {}) {
+  const tz = resolveTimeZone(timeZone || settings?.timeZone);
   const activeStartMin = parseTimeToMinutes(settings.activeStart) ?? 540;
   const activeEndMin = parseTimeToMinutes(settings.activeEnd) ?? 1320;
   const rawCap = Number(settings.maxFocusCapMinutes);
   const maxFocusCapMinutes = Number.isFinite(rawCap)
     ? Math.max(0, Math.round(rawCap))
     : 300;
+  const rawMinSlot = Number(settings.minFocusSlotMinutes);
+  const minFocusSlotMinutes = Number.isFinite(rawMinSlot)
+    ? Math.max(5, Math.min(120, Math.round(rawMinSlot)))
+    : 30;
 
   const restBlocks = Array.isArray(settings.restBlocks) ? settings.restBlocks : [];
-  const quickBusyBlocks = Array.isArray(settings.quickBusyBlocks)
-    ? settings.quickBusyBlocks
-    : [];
   const onlineKeywords = Array.isArray(settings.onlineKeywords)
     ? settings.onlineKeywords
     : [];
@@ -237,7 +294,7 @@ export function computeDailyAvailability({
 
   const { dateStr: todayStr, exactMinutes: nowExactMinutes } = getZonedDateParts(
     now,
-    timeZone
+    tz
   );
 
   const eventSpans = [];
@@ -249,15 +306,24 @@ export function computeDailyAvailability({
       continue;
     }
 
-    const rawTravel =
-      ev.travelMinutes ?? calendarRules[ev.calendarId]?.travelMinutes ?? 0;
-    const travelMin = isOnlineEvent(ev, onlineKeywords)
+    const calRule = calendarRules[ev.calendarId];
+    const online = isOnlineEvent(ev, onlineKeywords);
+    const rawTravel = ev.travelMinutes ?? calRule?.travelMinutes ?? 0;
+    const travelMin = online
       ? 0
       : Math.max(0, Math.round(Number(rawTravel) || 0));
+    const blockGaps = Boolean(calRule?.blockGaps ?? ev.blockGaps);
 
     eventSpans.push({
+      calendarId: ev.calendarId || "primary",
+      summary: typeof ev.summary === "string" ? ev.summary.trim() : "",
+      startMs,
+      endMs,
       effectiveStartMs: startMs - travelMin * 60000,
       effectiveEndMs: endMs + travelMin * 60000,
+      travelMin,
+      online,
+      blockGaps,
     });
   }
 
@@ -271,28 +337,15 @@ export function computeDailyAvailability({
         : activeStartMin;
     const windowEndMin = activeEndMin;
 
-    if (windowEndMin <= windowStartMin) {
-      dailyResults.push({
-        date: dateStr,
-        isToday: i === 0,
-        windowStartMin,
-        windowEndMin,
-        busyIntervals: [],
-        freeSlots: [],
-        rawFreeMinutes: 0,
-        usableFocusMinutes: 0,
-      });
-      continue;
-    }
-
-    const dayStartMs = zonedLocalToUtcMs(dateStr, 0, timeZone);
+    const dayStartMs = zonedLocalToUtcMs(dateStr, 0, tz);
     const dayEndMs = zonedLocalToUtcMs(
       addDaysToDateString(dateStr, 1),
       0,
-      timeZone
+      tz
     );
 
-    const rawBusy = [];
+    const rawCalendarBusy = [];
+    const blockGapsGroups = new Map();
 
     for (const span of eventSpans) {
       if (span.effectiveEndMs <= dayStartMs || span.effectiveStartMs >= dayEndMs) {
@@ -302,26 +355,102 @@ export function computeDailyAvailability({
       const clippedEndMs = Math.min(span.effectiveEndMs, dayEndMs);
       const startMin = Math.floor((clippedStartMs - dayStartMs) / 60000);
       const endMin = Math.ceil((clippedEndMs - dayStartMs) / 60000);
-      rawBusy.push({ startMin, endMin });
+
+      if (span.blockGaps && !span.online) {
+        if (!blockGapsGroups.has(span.calendarId)) {
+          blockGapsGroups.set(span.calendarId, []);
+        }
+        blockGapsGroups.get(span.calendarId).push({
+          startMin,
+          endMin,
+          summary: span.summary,
+          travelMin: span.travelMin,
+        });
+      } else {
+        const baseTitle = span.summary || "Calendar event";
+        const label =
+          span.travelMin > 0 ? `${baseTitle} (+ travel)` : baseTitle;
+        rawCalendarBusy.push({ startMin, endMin, label });
+      }
     }
 
+    for (const [, group] of blockGapsGroups.entries()) {
+      if (group.length === 0) continue;
+      group.sort((a, b) => a.startMin - b.startMin);
+      const groupStart = Math.min(...group.map((g) => g.startMin));
+      const groupEnd = Math.max(...group.map((g) => g.endMin));
+      const firstTitle = group[0].summary || "Schedule";
+      const hasTravel = group.some((g) => g.travelMin > 0);
+      const label =
+        group.length === 1
+          ? `${firstTitle}${hasTravel ? " (+ travel)" : ""}`
+          : `${firstTitle} + ${group.length - 1} more (gaps blocked${
+              hasTravel ? ", + travel" : ""
+            })`;
+      rawCalendarBusy.push({ startMin: groupStart, endMin: groupEnd, label });
+    }
+
+    const calendarBusyBlocks = mergeLabeledIntervals(
+      rawCalendarBusy
+        .map((interval) => ({
+          startMin: Math.max(0, interval.startMin),
+          endMin: Math.min(1440, interval.endMin),
+          label: interval.label,
+        }))
+        .filter((interval) => interval.endMin > interval.startMin)
+    );
+
+    if (windowEndMin <= windowStartMin) {
+      dailyResults.push({
+        date: dateStr,
+        isToday: i === 0,
+        windowStartMin,
+        windowEndMin,
+        calendarBusyBlocks,
+        restBusyBlocks: [],
+        busyIntervals: [],
+        freeSlots: [],
+        ignoredShortSlots: [],
+        minFocusSlotMinutes,
+        rawFreeMinutes: 0,
+        usableFocusMinutes: 0,
+        isCapped: false,
+      });
+      continue;
+    }
+
+    const rawRestBusy = [];
     for (const rest of restBlocks) {
       const interval = resolveIntervalMinutes(rest);
-      if (interval) rawBusy.push(interval);
+      if (interval) {
+        rawRestBusy.push({
+          ...interval,
+          label: rest.label || "Rest",
+        });
+      }
     }
 
-    for (const quick of quickBusyBlocks) {
-      if (quick?.date !== dateStr) continue;
-      const interval = resolveIntervalMinutes(quick);
-      if (interval) rawBusy.push(interval);
-    }
+    const restBusyBlocks = mergeLabeledIntervals(
+      rawRestBusy
+        .map((interval) => ({
+          startMin: Math.max(windowStartMin, interval.startMin),
+          endMin: Math.min(windowEndMin, interval.endMin),
+          label: interval.label,
+        }))
+        .filter((interval) => interval.endMin > interval.startMin)
+    );
+
+    const rawBusy = [...rawCalendarBusy, ...rawRestBusy];
 
     let durationOnlySimMinutes = 0;
     for (const sim of simList) {
       if (!sim || sim.date !== dateStr) continue;
       const interval = resolveIntervalMinutes(sim);
       if (interval) {
-        rawBusy.push(interval);
+        rawBusy.push({
+          ...interval,
+          label: sim.label || "Simulated shift",
+        });
       } else if (
         typeof sim.durationMinutes === "number" &&
         Number.isFinite(sim.durationMinutes) &&
@@ -335,16 +464,17 @@ export function computeDailyAvailability({
       .map((interval) => ({
         startMin: Math.max(windowStartMin, interval.startMin),
         endMin: Math.min(windowEndMin, interval.endMin),
+        label: interval.label,
       }))
       .filter((interval) => interval.endMin > interval.startMin);
 
-    const busyIntervals = mergeIntervals(clippedBusy);
+    const busyIntervals = mergeLabeledIntervals(clippedBusy);
 
-    let freeSlots = [];
+    let candidateSlots = [];
     let cursor = windowStartMin;
     for (const busy of busyIntervals) {
       if (busy.startMin > cursor) {
-        freeSlots.push({
+        candidateSlots.push({
           startMin: cursor,
           endMin: busy.startMin,
           startLabel: formatMinutes(cursor),
@@ -355,7 +485,7 @@ export function computeDailyAvailability({
       cursor = Math.max(cursor, busy.endMin);
     }
     if (cursor < windowEndMin) {
-      freeSlots.push({
+      candidateSlots.push({
         startMin: cursor,
         endMin: windowEndMin,
         startLabel: formatMinutes(cursor),
@@ -365,7 +495,20 @@ export function computeDailyAvailability({
     }
 
     if (durationOnlySimMinutes > 0) {
-      freeSlots = deductDurationFromFreeSlots(freeSlots, durationOnlySimMinutes);
+      candidateSlots = deductDurationFromFreeSlots(
+        candidateSlots,
+        durationOnlySimMinutes
+      );
+    }
+
+    const freeSlots = [];
+    const ignoredShortSlots = [];
+    for (const slot of candidateSlots) {
+      if (slot.durationMinutes >= minFocusSlotMinutes) {
+        freeSlots.push(slot);
+      } else {
+        ignoredShortSlots.push(slot);
+      }
     }
 
     const rawFreeMinutes = freeSlots.reduce(
@@ -379,10 +522,15 @@ export function computeDailyAvailability({
       isToday: i === 0,
       windowStartMin,
       windowEndMin,
+      calendarBusyBlocks,
+      restBusyBlocks,
       busyIntervals,
       freeSlots,
+      ignoredShortSlots,
+      minFocusSlotMinutes,
       rawFreeMinutes,
       usableFocusMinutes,
+      isCapped: rawFreeMinutes > usableFocusMinutes,
     });
   }
 
@@ -437,6 +585,10 @@ function computeBaselineDailyFocusCap(settings = {}) {
   const maxFocusCapMinutes = Number.isFinite(rawCap)
     ? Math.max(0, Math.round(rawCap))
     : 300;
+  const rawMinSlot = Number(settings.minFocusSlotMinutes);
+  const minFocusSlotMinutes = Number.isFinite(rawMinSlot)
+    ? Math.max(5, Math.min(120, Math.round(rawMinSlot)))
+    : 30;
 
   const restBlocks = Array.isArray(settings.restBlocks) ? settings.restBlocks : [];
   const clippedRest = restBlocks
@@ -449,11 +601,20 @@ function computeBaselineDailyFocusCap(settings = {}) {
     .filter((b) => b.endMin > b.startMin);
 
   const mergedRest = mergeIntervals(clippedRest);
-  const totalRestMinutes = mergedRest.reduce(
-    (sum, b) => sum + (b.endMin - b.startMin),
-    0
-  );
-  const rawActiveMinutes = Math.max(0, activeEndMin - activeStartMin - totalRestMinutes);
+  let rawActiveMinutes = 0;
+  let cursor = activeStartMin;
+  for (const rest of mergedRest) {
+    const gap = rest.startMin - cursor;
+    if (gap >= minFocusSlotMinutes) {
+      rawActiveMinutes += gap;
+    }
+    cursor = Math.max(cursor, rest.endMin);
+  }
+  const tailGap = activeEndMin - cursor;
+  if (tailGap >= minFocusSlotMinutes) {
+    rawActiveMinutes += tailGap;
+  }
+
   return Math.min(rawActiveMinutes, maxFocusCapMinutes);
 }
 
@@ -581,6 +742,24 @@ export function computeDeadlineWorkloads(
   };
 }
 
+export function getTodayNextFreeSlot(todayAvailability) {
+  const freeSlots = Array.isArray(todayAvailability?.freeSlots)
+    ? todayAvailability.freeSlots
+    : [];
+  if (freeSlots.length === 0) return null;
+
+  const slot = freeSlots[0];
+  const windowStartMin = Number.isFinite(todayAvailability?.windowStartMin)
+    ? todayAvailability.windowStartMin
+    : slot.startMin;
+
+  return {
+    ...slot,
+    isNow: slot.startMin <= windowStartMin,
+    startsInMinutes: Math.max(0, slot.startMin - windowStartMin),
+  };
+}
+
 export function computeRadar({
   events = [],
   tasks = [],
@@ -589,8 +768,9 @@ export function computeRadar({
   simulatedBlocks = [],
   now = new Date(),
   days = 14,
-  timeZone = DEFAULT_TIME_ZONE,
+  timeZone,
 } = {}) {
+  const tz = resolveTimeZone(timeZone || settings?.timeZone);
   const dailyAvailability = computeDailyAvailability({
     events,
     settings,
@@ -598,11 +778,12 @@ export function computeRadar({
     simulatedBlocks,
     now,
     days,
-    timeZone,
+    timeZone: tz,
   });
 
+  const todayAvailability = dailyAvailability[0] || null;
   const todayStr =
-    dailyAvailability[0]?.date || getZonedDateParts(now, timeZone).dateStr;
+    todayAvailability?.date || getZonedDateParts(now, tz).dateStr;
 
   const workload = computeDeadlineWorkloads(
     tasks,
@@ -627,11 +808,17 @@ export function computeRadar({
     0
   );
 
+  const nextFreeSlot = getTodayNextFreeSlot(todayAvailability);
+  const todayUsableMinutes = todayAvailability?.usableFocusMinutes ?? 0;
+
   return {
     todayStr,
     days: dailyAvailability,
     deadlines: workload.deadlines,
     overallStatus,
+    horizonStatus: overallStatus,
+    nextFreeSlot,
+    todayUsableMinutes,
     totalUsableFocusMinutes,
     totalOpenWorkMinutes: workload.totalOpenWorkMinutes,
     totalDeadlineWorkMinutes: workload.totalDeadlineWorkMinutes,
@@ -647,15 +834,16 @@ export function simulateRadarWithBlock({
   simulatedBlock = null,
   now = new Date(),
   days = 14,
-  timeZone = DEFAULT_TIME_ZONE,
+  timeZone,
 } = {}) {
+  const tz = resolveTimeZone(timeZone || settings?.timeZone);
   const baseline = computeRadar({
     events,
     tasks,
     settings,
     now,
     days,
-    timeZone,
+    timeZone: tz,
   });
 
   const simulated = computeRadar({
@@ -665,7 +853,7 @@ export function simulateRadarWithBlock({
     simulatedBlock,
     now,
     days,
-    timeZone,
+    timeZone: tz,
   });
 
   const baselineByDate = new Map(
@@ -697,5 +885,161 @@ export function simulateRadarWithBlock({
       simulatedOverallStatus: simulated.overallStatus,
       deadlineImpacts,
     },
+  };
+}
+
+function formatAbsHoursShort(absMinutes) {
+  if (!Number.isFinite(absMinutes) || absMinutes <= 0) return "0h";
+  const roundedHours = Math.round((absMinutes / 60) * 10) / 10;
+  return `${roundedHours}h`;
+}
+
+function getDeadlineHeadlineLabel(deadlineEntry) {
+  const tasksDue = Array.isArray(deadlineEntry?.tasksDueOnDate)
+    ? deadlineEntry.tasksDueOnDate
+    : [];
+  if (tasksDue.length === 0) {
+    return formatShortDate(deadlineEntry?.date || "");
+  }
+  const firstTitle = tasksDue[0]?.title || formatShortDate(deadlineEntry.date);
+  return tasksDue.length > 1
+    ? `${firstTitle} (+${tasksDue.length - 1})`
+    : firstTitle;
+}
+
+export function evaluateShiftCheck({
+  events = [],
+  tasks = [],
+  settings = {},
+  date,
+  start,
+  end,
+  now = new Date(),
+  days = 14,
+  timeZone,
+} = {}) {
+  const tz = resolveTimeZone(timeZone || settings?.timeZone);
+  const startMin = parseTimeToMinutes(start);
+  const endMin = parseTimeToMinutes(end);
+  const baseline = computeRadar({
+    events,
+    tasks,
+    settings,
+    now,
+    days,
+    timeZone: tz,
+  });
+
+  const targetDay = baseline.days.find((d) => d.date === date) || null;
+
+  if (!date || startMin === null || endMin === null || endMin <= startMin) {
+    return {
+      valid: false,
+      hasConflict: false,
+      conflicts: [],
+      conflictMessage: "",
+      verdict: "invalid",
+      verdictTone: "neutral",
+      verdictHeadline: "Choose a valid start and end time.",
+      failingDeadline: null,
+      tightestDeadline: null,
+      baseline,
+      simulated: null,
+      impact: null,
+      targetDay,
+      simulatedDay: null,
+    };
+  }
+
+  const calendarBlocks = targetDay?.calendarBusyBlocks || [];
+  const conflicts = calendarBlocks.filter(
+    (block) => startMin < block.endMin && endMin > block.startMin
+  );
+
+  if (conflicts.length > 0) {
+    const conflictSummary = conflicts
+      .map(
+        (c) => `${c.label || "Calendar event"} (${c.startLabel}–${c.endLabel})`
+      )
+      .join(", ");
+
+    return {
+      valid: true,
+      hasConflict: true,
+      conflicts,
+      conflictMessage: `Conflict: overlaps with ${conflictSummary}`,
+      verdict: "conflict",
+      verdictTone: "critical",
+      verdictHeadline: `Conflict: overlaps with ${conflictSummary}`,
+      failingDeadline: null,
+      tightestDeadline: null,
+      baseline,
+      simulated: null,
+      impact: null,
+      targetDay,
+      simulatedDay: null,
+    };
+  }
+
+  const sim = simulateRadarWithBlock({
+    events,
+    tasks,
+    settings,
+    simulatedBlock: { date, start, end, label: "Proposed shift" },
+    now,
+    days,
+    timeZone: tz,
+  });
+
+  const simulatedDay =
+    sim.simulated.days.find((d) => d.date === date) || null;
+  const simDeadlines = sim.simulated.deadlines || [];
+
+  let failingDeadline = null;
+  let tightestDeadline = null;
+  for (const dl of simDeadlines) {
+    if (!tightestDeadline || dl.bufferMinutes < tightestDeadline.bufferMinutes) {
+      tightestDeadline = dl;
+    }
+    if ((dl.bufferMinutes < 0 || dl.isOverdue) && !failingDeadline) {
+      failingDeadline = dl;
+    }
+  }
+
+  let verdict = "yes";
+  let verdictTone = "safe";
+  let verdictHeadline = "Yes, doable (no upcoming deadlines)";
+
+  if (failingDeadline) {
+    const shortAmount = formatAbsHoursShort(
+      Math.abs(failingDeadline.bufferMinutes)
+    );
+    const label = getDeadlineHeadlineLabel(failingDeadline);
+    verdict = "no";
+    verdictTone = "critical";
+    verdictHeadline = `No, ${shortAmount} short for ${label}`;
+  } else if (tightestDeadline) {
+    verdict = "yes";
+    verdictTone = tightestDeadline.status === "Tight" ? "tight" : "safe";
+    verdictHeadline = `Yes, doable (${formatHoursSigned(
+      tightestDeadline.bufferMinutes
+    )} buffer left)`;
+  }
+
+  return {
+    valid: true,
+    hasConflict: false,
+    conflicts: [],
+    conflictMessage: "",
+    verdict,
+    verdictTone,
+    verdictHeadline,
+    failingDeadline,
+    tightestDeadline,
+    baseline: sim.baseline,
+    simulated: sim.simulated,
+    impact: sim.impact,
+    targetDay,
+    simulatedDay,
   };
 }

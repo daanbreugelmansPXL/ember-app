@@ -52,13 +52,9 @@ export async function ensureUserProfile(user) {
 
   if (!userSnap.exists()) {
     const newProfile = {
-      displayName: user.displayName || "Adventurer",
+      displayName: user.displayName || "Ember User",
       email: user.email || "",
-      level: 1,
-      xp: 0,
-      hp: 10,
-      streak: 0,
-      gold: 0,
+      lastPruneWeekKey: null,
       settings: createDefaultSettings(),
       createdAt: serverTimestamp(),
     };
@@ -68,9 +64,7 @@ export async function ensureUserProfile(user) {
   }
 
   const data = userSnap.data();
-  const { settings, needsPersist } = normalizeUserSettings(data.settings, {
-    prunePastBlocks: true,
-  });
+  const { settings, needsPersist } = normalizeUserSettings(data.settings);
 
   if (needsPersist) {
     await setDoc(userRef, { settings }, { merge: true });

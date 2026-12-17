@@ -1,0 +1,387 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // This security rules file assumes the following data structures under
+    // strict per-user isolation (/users/{userId}):
+    //
+    // 1. Collection: users
+    //    Document ID: {userId} (must match request.auth.uid)
+    //    Fields:
+    //      - displayName: string (required, 1..100 chars)
+    //      - email: string (required, valid email or "", <= 254 chars)
+    //      - createdAt: timestamp (required, immutable after creation)
+    //      - lastPruneWeekKey: string | null (optional, <= 32 chars)
+    //      - settings: map (required)
+    //          - timeZone: string (optional for legacy docs, 1..100 chars)
+    //          - activeStart: string (required, "HH:MM" 00:00..23:59)
+    //          - activeEnd: string (required, "HH:MM" 00:00..24:00)
+    //          - minFocusSlotMinutes: number (required, 5..120)
+    //          - maxFocusCapMinutes: number (required, 30..960)
+    //          - restBlocks: list (required, <= 20 items)
+    //          - onlineKeywords: list (required, <= 50 items)
+    //          - categories: list (required, 1..30 items)
+    //          - calendarRules: map (required, <= 50 entries)
+    //          - syncDeadlinesToCalendar: bool (optional)
+    //          - emberDeadlinesCalendarId: string | null (optional, <= 256 chars)
+    //          - campfireHour: number (optional, 0..23)
+    //          - devMode: bool (optional)
+    //      - Legacy compatibility fields (read/merge-update allowed for existing docs):
+    //        level, xp, hp, streak, gold: number (optional, 0..1000000)
+    //
+    // 2. Subcollection: users/{userId}/tasks
+    //    Document ID: {taskId} (auto-generated or restored ID)
+    //    Fields:
+    //      - title: string (required, 1..300 chars)
+    //      - notes: string (optional, <= 5000 chars)
+    //      - category: string (optional, <= 60 chars)
+    //      - size: string (required, 'XS' | 'S' | 'M' | 'L'; legacy 'XL' preserved on update only)
+    //      - priority: string (required, 'low' | 'normal' | 'high')
+    //      - deadline: string | null (optional, "YYYY-MM-DD" or null)
+    //      - parentId: string | null (optional, <= 128 chars or null)
+    //      - completed: bool (required)
+    //      - completedAt: timestamp | number | null (optional)
+    //      - createdAt: timestamp (required, immutable after creation)
+    //      - usedIgnition: bool (optional)
+    //      - trackedMinutes: number (optional, 0..100000)
+    //      - calendarDeadlineEventId: string | null (optional, <= 256 chars)
+    //      - calendarWorkEventId: string | null (optional legacy field, <= 256 chars)
+    //
+    // 3. Subcollection: users/{userId}/quests
+    //    Document ID: {questId}
+    //    Fields:
+    //      - title: string (required, 1..200 chars)
+    //      - kind: string (required, 'build' | 'avoid' | 'challenge')
+    //      - targetPerWeek: int (required, 1..7)
+    //      - cue: string | null (optional, <= 200 chars)
+    //      - category: string (optional, <= 60 chars)
+    //      - active: bool (required)
+    //      - archivedAt: timestamp | null (optional)
+    //      - createdAt: timestamp (required, immutable after creation)
+    //
+    // 4. Subcollection: users/{userId}/questMonths
+    //    Document ID: {monthKey} ("YYYY-MM")
+    //    Fields:
+    //      - days: map (required, <= 31 day entries)
+    //      - updatedAt: timestamp (optional)
+    //
+    // 5. Subcollection: users/{userId}/campfireMonths
+    //    Document ID: {monthKey} ("YYYY-MM")
+    //    Privacy: Structured scores and clickable tags only; NO free-text journal fields.
+    //    (Note: Firestore Rules CEL cannot iterate dynamic date keys inside `days`,
+    //     so top-level schema is locked to `days` (+ optional `updatedAt`) and bounded to 31 days.)
+    //    Fields:
+    //      - days: map (required, <= 31 day entries of { mood, productivity, contextTags, blockerTags, tasksDoneCount, questsDoneCount, updatedAt })
+    //      - updatedAt: timestamp (optional)
+    //
+    // 6. Subcollection: users/{userId}/monthlyStats
+    //    Document ID: {monthKey} ("YYYY-MM")
+    //    Fields:
+    //      - totalDone: number (required, 0..10000000)
+    //      - byCategory: map (required, <= 50 entries)
+    //      - bySize: map (required, <= 10 entries, keys in ['XS', 'S', 'M', 'L', 'XL'])
+    //      - onTimeCount: number (required, 0..10000000)
+    //      - lateCount: number (required, 0..10000000)
+    //      - ignitionCount: number (required, 0..10000000)
+    //      - trackedMinutes: number (required, 0..10000000)
+    //      - updatedAt: timestamp (optional)
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() <= 254 &&
+        email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidMonthKey(monthKey) {
+      return monthKey is string &&
+        monthKey.matches("^\\d{4}-(0[1-9]|1[0-2])$");
+    }
+
+    function isValidDateKey(dateKey) {
+      return dateKey is string &&
+        dateKey.matches("^\\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])$");
+    }
+
+    function isValidTimeString(str, allowEndOfDay) {
+      return str is string && (
+        allowEndOfDay
+          ? str.matches("^(([01]\\d|2[0-3]):[0-5]\\d|24:00)$")
+          : str.matches("^([01]\\d|2[0-3]):[0-5]\\d$")
+      );
+    }
+
+    function isNonNegativeBoundedNumber(val, maxVal) {
+      return val is number && val >= 0 && val <= maxVal;
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidSettings(s) {
+      return s is map &&
+        s.keys().hasOnly([
+          'timeZone',
+          'activeStart',
+          'activeEnd',
+          'minFocusSlotMinutes',
+          'maxFocusCapMinutes',
+          'restBlocks',
+          'onlineKeywords',
+          'categories',
+          'calendarRules',
+          'syncDeadlinesToCalendar',
+          'emberDeadlinesCalendarId',
+          'campfireHour',
+          'devMode'
+        ]) &&
+        s.keys().hasAll([
+          'activeStart',
+          'activeEnd',
+          'minFocusSlotMinutes',
+          'maxFocusCapMinutes',
+          'restBlocks',
+          'onlineKeywords',
+          'categories',
+          'calendarRules'
+        ]) &&
+        (!('timeZone' in s) || (s.timeZone is string && s.timeZone.size() >= 1 && s.timeZone.size() <= 100)) &&
+        isValidTimeString(s.activeStart, false) &&
+        isValidTimeString(s.activeEnd, true) &&
+        (s.minFocusSlotMinutes is number && s.minFocusSlotMinutes >= 5 && s.minFocusSlotMinutes <= 120) &&
+        (s.maxFocusCapMinutes is number && s.maxFocusCapMinutes >= 30 && s.maxFocusCapMinutes <= 960) &&
+        (s.restBlocks is list && s.restBlocks.size() <= 20) &&
+        (s.onlineKeywords is list && s.onlineKeywords.size() <= 50) &&
+        (s.categories is list && s.categories.size() >= 1 && s.categories.size() <= 30) &&
+        (s.calendarRules is map && s.calendarRules.size() <= 50) &&
+        (!('syncDeadlinesToCalendar' in s) || s.syncDeadlinesToCalendar is bool) &&
+        (!('emberDeadlinesCalendarId' in s) || s.emberDeadlinesCalendarId == null || (s.emberDeadlinesCalendarId is string && s.emberDeadlinesCalendarId.size() <= 256)) &&
+        (!('campfireHour' in s) || (s.campfireHour is number && s.campfireHour >= 0 && s.campfireHour <= 23)) &&
+        (!('devMode' in s) || s.devMode is bool);
+    }
+
+    function isValidUser(data) {
+      return hasOnlyAllowedFields([
+          'displayName',
+          'email',
+          'createdAt',
+          'lastPruneWeekKey',
+          'settings',
+          'level',
+          'xp',
+          'hp',
+          'streak',
+          'gold'
+        ]) &&
+        hasRequiredFields(['displayName', 'email', 'createdAt', 'settings']) &&
+        (data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100) &&
+        (data.email == "" || isValidEmail(data.email)) &&
+        (data.createdAt is timestamp) &&
+        (!('lastPruneWeekKey' in data) || data.lastPruneWeekKey == null || (data.lastPruneWeekKey is string && data.lastPruneWeekKey.size() <= 32)) &&
+        isValidSettings(data.settings) &&
+        (!('level' in data) || isNonNegativeBoundedNumber(data.level, 1000000)) &&
+        (!('xp' in data) || isNonNegativeBoundedNumber(data.xp, 1000000)) &&
+        (!('hp' in data) || isNonNegativeBoundedNumber(data.hp, 1000000)) &&
+        (!('streak' in data) || isNonNegativeBoundedNumber(data.streak, 1000000)) &&
+        (!('gold' in data) || isNonNegativeBoundedNumber(data.gold, 1000000));
+    }
+
+    function isValidTask(data) {
+      return hasOnlyAllowedFields([
+          'title',
+          'notes',
+          'category',
+          'size',
+          'priority',
+          'deadline',
+          'parentId',
+          'completed',
+          'completedAt',
+          'createdAt',
+          'usedIgnition',
+          'trackedMinutes',
+          'calendarDeadlineEventId',
+          'calendarWorkEventId'
+        ]) &&
+        hasRequiredFields(['title', 'size', 'priority', 'completed', 'createdAt']) &&
+        (data.title is string && data.title.size() >= 1 && data.title.size() <= 300) &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 5000)) &&
+        (!('category' in data) || (data.category is string && data.category.size() <= 60)) &&
+        (data.size in ['XS', 'S', 'M', 'L', 'XL']) &&
+        (data.priority in ['low', 'normal', 'high']) &&
+        (!('deadline' in data) || data.deadline == null || isValidDateKey(data.deadline)) &&
+        (!('parentId' in data) || data.parentId == null || (data.parentId is string && data.parentId.size() >= 1 && data.parentId.size() <= 128)) &&
+        (data.completed is bool) &&
+        (!('completedAt' in data) || data.completedAt == null || data.completedAt is timestamp || isNonNegativeBoundedNumber(data.completedAt, 9999999999999)) &&
+        (data.createdAt is timestamp) &&
+        (!('usedIgnition' in data) || data.usedIgnition is bool) &&
+        (!('trackedMinutes' in data) || isNonNegativeBoundedNumber(data.trackedMinutes, 100000)) &&
+        (!('calendarDeadlineEventId' in data) || data.calendarDeadlineEventId == null || (data.calendarDeadlineEventId is string && data.calendarDeadlineEventId.size() <= 256)) &&
+        (!('calendarWorkEventId' in data) || data.calendarWorkEventId == null || (data.calendarWorkEventId is string && data.calendarWorkEventId.size() <= 256));
+    }
+
+    function isValidQuest(data) {
+      return hasOnlyAllowedFields([
+          'title',
+          'kind',
+          'targetPerWeek',
+          'cue',
+          'category',
+          'active',
+          'archivedAt',
+          'createdAt'
+        ]) &&
+        hasRequiredFields(['title', 'kind', 'targetPerWeek', 'active', 'createdAt']) &&
+        (data.title is string && data.title.size() >= 1 && data.title.size() <= 200) &&
+        (data.kind in ['build', 'avoid', 'challenge']) &&
+        (data.targetPerWeek is int && data.targetPerWeek >= 1 && data.targetPerWeek <= 7) &&
+        (!('cue' in data) || data.cue == null || (data.cue is string && data.cue.size() <= 200)) &&
+        (!('category' in data) || (data.category is string && data.category.size() <= 60)) &&
+        (data.active is bool) &&
+        (!('archivedAt' in data) || data.archivedAt == null || data.archivedAt is timestamp) &&
+        (data.createdAt is timestamp);
+    }
+
+    function isValidQuestMonth(data) {
+      return hasOnlyAllowedFields(['days', 'updatedAt']) &&
+        hasRequiredFields(['days']) &&
+        (data.days is map && data.days.size() <= 31) &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidCampfireMonth(data) {
+      // Strictly disallow top-level free-text journal/reflection fields
+      return hasOnlyAllowedFields(['days', 'updatedAt']) &&
+        hasRequiredFields(['days']) &&
+        (data.days is map && data.days.size() <= 31) &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidMonthlyStats(data) {
+      return hasOnlyAllowedFields([
+          'totalDone',
+          'byCategory',
+          'bySize',
+          'onTimeCount',
+          'lateCount',
+          'ignitionCount',
+          'trackedMinutes',
+          'updatedAt'
+        ]) &&
+        hasRequiredFields([
+          'totalDone',
+          'byCategory',
+          'bySize',
+          'onTimeCount',
+          'lateCount',
+          'ignitionCount',
+          'trackedMinutes'
+        ]) &&
+        isNonNegativeBoundedNumber(data.totalDone, 10000000) &&
+        (data.byCategory is map && data.byCategory.size() <= 50) &&
+        (data.bySize is map && data.bySize.size() <= 10 && data.bySize.keys().hasOnly(['XS', 'S', 'M', 'L', 'XL'])) &&
+        isNonNegativeBoundedNumber(data.onTimeCount, 10000000) &&
+        isNonNegativeBoundedNumber(data.lateCount, 10000000) &&
+        isNonNegativeBoundedNumber(data.ignitionCount, 10000000) &&
+        isNonNegativeBoundedNumber(data.trackedMinutes, 10000000) &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidUser(request.resource.data);
+      allow update: if isOwner(userId) &&
+        isValidUser(request.resource.data) &&
+        (!('createdAt' in resource.data) || areImmutableFieldsUnchanged(['createdAt']));
+      allow delete: if isOwner(userId);
+
+      match /tasks/{taskId} {
+        allow read: if isOwner(userId);
+        // New V1 tasks only allow XS|S|M|L
+        allow create: if isOwner(userId) &&
+          isValidTask(request.resource.data) &&
+          request.resource.data.size in ['XS', 'S', 'M', 'L'];
+        // Allow updating legacy XL tasks gracefully without permitting new XL assignments
+        allow update: if isOwner(userId) &&
+          isValidTask(request.resource.data) &&
+          (!('createdAt' in resource.data) || areImmutableFieldsUnchanged(['createdAt'])) &&
+          (request.resource.data.size in ['XS', 'S', 'M', 'L'] ||
+            (resource.data.size == 'XL' && request.resource.data.size == 'XL'));
+        allow delete: if isOwner(userId);
+      }
+
+      match /quests/{questId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidQuest(request.resource.data);
+        allow update: if isOwner(userId) &&
+          isValidQuest(request.resource.data) &&
+          (!('createdAt' in resource.data) || areImmutableFieldsUnchanged(['createdAt']));
+        allow delete: if isOwner(userId);
+      }
+
+      match /questMonths/{monthKey} {
+        allow read: if isOwner(userId);
+        allow create, update: if isOwner(userId) &&
+          isValidMonthKey(monthKey) &&
+          isValidQuestMonth(request.resource.data);
+        allow delete: if isOwner(userId) && isValidMonthKey(monthKey);
+      }
+
+      match /campfireMonths/{monthKey} {
+        allow read: if isOwner(userId);
+        allow create, update: if isOwner(userId) &&
+          isValidMonthKey(monthKey) &&
+          isValidCampfireMonth(request.resource.data);
+        allow delete: if isOwner(userId) && isValidMonthKey(monthKey);
+      }
+
+      match /monthlyStats/{monthKey} {
+        allow read: if isOwner(userId);
+        allow create, update: if isOwner(userId) &&
+          isValidMonthKey(monthKey) &&
+          isValidMonthlyStats(request.resource.data);
+        allow delete: if isOwner(userId) && isValidMonthKey(monthKey);
+      }
+    }
+
+    // Explicit default deny for all other paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

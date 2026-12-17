@@ -1,42 +1,42 @@
 import { doc, setDoc } from "firebase/firestore";
 import { db } from "../firebase.js";
+import { getBrowserTimeZone, isValidTimeZone } from "../utils/schedule.js";
 
 export const DEFAULT_USER_SETTINGS = {
+  timeZone: getBrowserTimeZone(),
   activeStart: "09:00",
   activeEnd: "22:00",
   maxFocusCapMinutes: 300,
+  minFocusSlotMinutes: 30,
   restBlocks: [
     { id: "lunch", label: "Lunch", start: "12:00", end: "13:00" },
   ],
   onlineKeywords: ["online", "teams", "zoom", "remote"],
-  categories: ["Studie", "Projecten", "Health", "Sociaal", "Thuis"],
+  categories: ["Study", "Projects", "Health", "Personal", "Home"],
   calendarRules: {},
-  quickBusyBlocks: [],
+  campfireHour: 21,
+  syncDeadlinesToCalendar: false,
+  emberDeadlinesCalendarId: null,
+  devMode: false,
 };
 
 const TIME_PATTERN = /^(?:([01]\d|2[0-3]):([0-5]\d)|24:00)$/;
-const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
-
-const brusselsDateTimeFormatter = new Intl.DateTimeFormat("en-US", {
-  timeZone: "Europe/Brussels",
-  year: "numeric",
-  month: "2-digit",
-  day: "2-digit",
-  hour: "2-digit",
-  minute: "2-digit",
-  hourCycle: "h23",
-});
 
 export function createDefaultSettings() {
   return {
+    timeZone: getBrowserTimeZone(),
     activeStart: DEFAULT_USER_SETTINGS.activeStart,
     activeEnd: DEFAULT_USER_SETTINGS.activeEnd,
     maxFocusCapMinutes: DEFAULT_USER_SETTINGS.maxFocusCapMinutes,
+    minFocusSlotMinutes: DEFAULT_USER_SETTINGS.minFocusSlotMinutes,
     restBlocks: DEFAULT_USER_SETTINGS.restBlocks.map((b) => ({ ...b })),
     onlineKeywords: [...DEFAULT_USER_SETTINGS.onlineKeywords],
     categories: [...DEFAULT_USER_SETTINGS.categories],
     calendarRules: {},
-    quickBusyBlocks: [],
+    campfireHour: DEFAULT_USER_SETTINGS.campfireHour,
+    syncDeadlinesToCalendar: DEFAULT_USER_SETTINGS.syncDeadlinesToCalendar,
+    emberDeadlinesCalendarId: DEFAULT_USER_SETTINGS.emberDeadlinesCalendarId,
+    devMode: DEFAULT_USER_SETTINGS.devMode,
   };
 }
 
@@ -54,19 +54,6 @@ export function timeToMinutes(str) {
   return h * 60 + m;
 }
 
-export function getCurrentBrusselsDateAndMinutes(now = new Date()) {
-  const parts = brusselsDateTimeFormatter.formatToParts(now);
-  const map = {};
-  for (const part of parts) {
-    if (part.type !== "literal") {
-      map[part.type] = part.value;
-    }
-  }
-  const dateStr = `${map.year}-${map.month}-${map.day}`;
-  const minutes = Number(map.hour) * 60 + Number(map.minute);
-  return { dateStr, minutes };
-}
-
 function normalizeRestBlocks(rawBlocks) {
   if (!Array.isArray(rawBlocks)) {
     return DEFAULT_USER_SETTINGS.restBlocks.map((b) => ({ ...b }));
@@ -78,7 +65,10 @@ function normalizeRestBlocks(rawBlocks) {
   for (let i = 0; i < rawBlocks.length; i++) {
     const block = rawBlocks[i];
     if (!block || typeof block !== "object") continue;
-    if (!isValidTimeString(block.start, false) || !isValidTimeString(block.end, true)) {
+    if (
+      !isValidTimeString(block.start, false) ||
+      !isValidTimeString(block.end, true)
+    ) {
       continue;
     }
     const startMin = timeToMinutes(block.start);
@@ -169,67 +159,13 @@ function normalizeCalendarRules(rawRules) {
       keywordFilter:
         typeof rule.keywordFilter === "string" ? rule.keywordFilter : "",
       travelMinutes,
+      blockGaps: Boolean(rule.blockGaps),
     };
   }
   return normalized;
 }
 
-export function prunePastQuickBusyBlocks(blocks, now = new Date()) {
-  if (!Array.isArray(blocks)) {
-    return { blocks: [], pruned: false };
-  }
-
-  const { dateStr: todayStr, minutes: nowMinutes } =
-    getCurrentBrusselsDateAndMinutes(now);
-
-  const kept = [];
-  const seenIds = new Set();
-
-  for (let i = 0; i < blocks.length; i++) {
-    const block = blocks[i];
-    if (!block || typeof block !== "object") continue;
-    if (typeof block.date !== "string" || !DATE_PATTERN.test(block.date)) continue;
-    if (!isValidTimeString(block.start, false) || !isValidTimeString(block.end, true)) {
-      continue;
-    }
-
-    const startMin = timeToMinutes(block.start);
-    const endMin = timeToMinutes(block.end);
-    if (startMin === null || endMin === null || endMin <= startMin) continue;
-
-    if (block.date < todayStr) continue;
-    if (block.date === todayStr && endMin <= nowMinutes) continue;
-
-    let id =
-      typeof block.id === "string" && block.id.trim()
-        ? block.id.trim()
-        : `busy-${block.date}-${i + 1}`;
-    while (seenIds.has(id)) {
-      id = `${id}-${i + 1}`;
-    }
-    seenIds.add(id);
-
-    kept.push({
-      id,
-      date: block.date,
-      start: block.start,
-      end: block.end,
-      label:
-        typeof block.label === "string" && block.label.trim()
-          ? block.label.trim()
-          : "Busy Block",
-    });
-  }
-
-  return {
-    blocks: kept,
-    pruned: kept.length !== blocks.length,
-  };
-}
-
-export function normalizeUserSettings(rawSettings, options = {}) {
-  const { prunePastBlocks = true, now = new Date() } = options;
-
+export function normalizeUserSettings(rawSettings) {
   const isMissingObject =
     !rawSettings || typeof rawSettings !== "object" || Array.isArray(rawSettings);
   const src = isMissingObject ? {} : rawSettings;
@@ -253,49 +189,73 @@ export function normalizeUserSettings(rawSettings, options = {}) {
     ? Math.max(30, Math.min(960, Math.round(rawCap)))
     : DEFAULT_USER_SETTINGS.maxFocusCapMinutes;
 
+  const rawMinSlot = Number(src.minFocusSlotMinutes);
+  const minFocusSlotMinutes = Number.isFinite(rawMinSlot)
+    ? Math.max(5, Math.min(120, Math.round(rawMinSlot)))
+    : DEFAULT_USER_SETTINGS.minFocusSlotMinutes;
+
+  const hasValidTimeZone = isValidTimeZone(src.timeZone);
+  const timeZone = hasValidTimeZone
+    ? src.timeZone.trim()
+    : getBrowserTimeZone();
+
+  const rawCampfireHour = Number(src.campfireHour);
+  const campfireHour = Number.isFinite(rawCampfireHour)
+    ? Math.max(0, Math.min(23, Math.round(rawCampfireHour)))
+    : DEFAULT_USER_SETTINGS.campfireHour;
+
+  const syncDeadlinesToCalendar = Boolean(src.syncDeadlinesToCalendar);
+  const emberDeadlinesCalendarId =
+    typeof src.emberDeadlinesCalendarId === "string" &&
+    src.emberDeadlinesCalendarId.trim()
+      ? src.emberDeadlinesCalendarId.trim()
+      : null;
+  const devMode = Boolean(src.devMode);
+
   const restBlocks = normalizeRestBlocks(src.restBlocks);
   const onlineKeywords = normalizeOnlineKeywords(src.onlineKeywords);
   const categories = normalizeCategories(src.categories);
   const calendarRules = normalizeCalendarRules(src.calendarRules);
 
-  const rawQuickBlocks = Array.isArray(src.quickBusyBlocks)
-    ? src.quickBusyBlocks
-    : [];
-  const quickResult = prunePastBlocks
-    ? prunePastQuickBusyBlocks(rawQuickBlocks, now)
-    : prunePastQuickBusyBlocks(rawQuickBlocks, new Date(0));
-
   const requiredKeys = [
+    "timeZone",
     "activeStart",
     "activeEnd",
     "maxFocusCapMinutes",
+    "minFocusSlotMinutes",
     "restBlocks",
     "onlineKeywords",
     "categories",
     "calendarRules",
-    "quickBusyBlocks",
+    "campfireHour",
+    "syncDeadlinesToCalendar",
+    "emberDeadlinesCalendarId",
+    "devMode",
   ];
   const missingKey = requiredKeys.some((key) => src[key] === undefined);
 
   return {
     settings: {
+      timeZone,
       activeStart,
       activeEnd,
       maxFocusCapMinutes,
+      minFocusSlotMinutes,
       restBlocks,
       onlineKeywords,
       categories,
       calendarRules,
-      quickBusyBlocks: quickResult.blocks,
+      campfireHour,
+      syncDeadlinesToCalendar,
+      emberDeadlinesCalendarId,
+      devMode,
     },
-    needsPersist: isMissingObject || missingKey || quickResult.pruned,
+    needsPersist: isMissingObject || missingKey || !hasValidTimeZone,
   };
 }
 
 export async function saveUserSettings(uid, nextSettings) {
-  const { settings } = normalizeUserSettings(nextSettings, {
-    prunePastBlocks: true,
-  });
+  const { settings } = normalizeUserSettings(nextSettings);
   await setDoc(doc(db, "users", uid), { settings }, { merge: true });
   return settings;
 }

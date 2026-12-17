@@ -50,6 +50,9 @@ export function SettingsModal({
       Math.round(((initialSettings.maxFocusCapMinutes ?? 300) / 60) * 10) / 10
     )
   );
+  const [minFocusSlotMinutes, setMinFocusSlotMinutes] = useState(() =>
+    Number(initialSettings.minFocusSlotMinutes) || 30
+  );
   const [restBlocks, setRestBlocks] = useState(() =>
     (initialSettings.restBlocks || []).map((block) => ({ ...block }))
   );
@@ -65,6 +68,7 @@ export function SettingsModal({
         enabled: Boolean(rule?.enabled),
         keywordFilter: rule?.keywordFilter || "",
         travelMinutes: Number(rule?.travelMinutes) || 0,
+        blockGaps: Boolean(rule?.blockGaps),
       };
     }
     return next;
@@ -107,6 +111,7 @@ export function SettingsModal({
             enabled: true,
             keywordFilter: "",
             travelMinutes: 0,
+            blockGaps: false,
           },
         };
       });
@@ -162,6 +167,7 @@ export function SettingsModal({
         enabled: false,
         keywordFilter: "",
         travelMinutes: 0,
+        blockGaps: false,
       };
       return {
         ...prev,
@@ -314,6 +320,7 @@ export function SettingsModal({
             ? rule.keywordFilter.trim()
             : "",
         travelMinutes: travel,
+        blockGaps: Boolean(rule.blockGaps),
       };
     }
 
@@ -324,6 +331,10 @@ export function SettingsModal({
         activeStart,
         activeEnd,
         maxFocusCapMinutes,
+        minFocusSlotMinutes: Math.max(
+          5,
+          Math.min(120, Math.round(Number(minFocusSlotMinutes) || 30))
+        ),
         restBlocks: cleanedRestBlocks,
         onlineKeywords: cleanedKeywords,
         categories: cleanedCategories,
@@ -523,10 +534,12 @@ export function SettingsModal({
                       enabled: false,
                       keywordFilter: "",
                       travelMinutes: 0,
+                      blockGaps: false,
                     };
                     const toggleId = `cal-toggle-${cal.id}`;
                     const kwId = `cal-kw-${cal.id}`;
                     const travelId = `cal-travel-${cal.id}`;
+                    const blockGapsId = `cal-gaps-${cal.id}`;
 
                     return (
                       <div
@@ -620,6 +633,29 @@ export function SettingsModal({
                             />
                           </div>
                         </div>
+
+                        <div className="mt-2.5 border-t border-slate-800/70 pt-2.5">
+                          <label
+                            htmlFor={blockGapsId}
+                            className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-300"
+                          >
+                            <input
+                              id={blockGapsId}
+                              type="checkbox"
+                              className="ember-checkbox text-[13px]"
+                              checked={Boolean(rule.blockGaps)}
+                              onChange={(e) =>
+                                updateCalendarRule(cal.id, {
+                                  blockGaps: e.target.checked,
+                                })
+                              }
+                            />
+                            <span>Block gaps between events</span>
+                            <span className="text-[11px] text-slate-500">
+                              (treats on-site breaks between first and last event as busy)
+                            </span>
+                          </label>
+                        </div>
                       </div>
                     );
                   })}
@@ -636,7 +672,7 @@ export function SettingsModal({
                 </h3>
               </div>
 
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
                 <div>
                   <label
                     htmlFor="settings-active-start"
@@ -688,6 +724,36 @@ export function SettingsModal({
                   />
                   <p className="mt-1 text-[10px] text-slate-500">
                     Cap: {minutesPreview} min / day
+                  </p>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="settings-min-slot"
+                    className="block text-[11px] font-medium uppercase tracking-wider text-slate-400"
+                  >
+                    Min focus slot
+                  </label>
+                  <select
+                    id="settings-min-slot"
+                    value={minFocusSlotMinutes}
+                    onChange={(e) =>
+                      setMinFocusSlotMinutes(Number(e.target.value))
+                    }
+                    className="mt-1.5 w-full rounded-md border border-slate-700/80 bg-[#080b11] px-3 py-2 text-xs text-slate-100 focus:border-orange-500/70 focus:outline-none"
+                  >
+                    {![15, 30, 45, 60].includes(minFocusSlotMinutes) && (
+                      <option value={minFocusSlotMinutes}>
+                        {minFocusSlotMinutes} min
+                      </option>
+                    )}
+                    <option value={15}>15 min</option>
+                    <option value={30}>30 min</option>
+                    <option value={45}>45 min</option>
+                    <option value={60}>60 min</option>
+                  </select>
+                  <p className="mt-1 text-[10px] text-slate-500">
+                    Ignores shorter gaps
                   </p>
                 </div>
               </div>

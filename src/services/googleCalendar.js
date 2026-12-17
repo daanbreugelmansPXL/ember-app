@@ -1,17 +1,17 @@
 import {
+  SIZE_DURATIONS,
   addDaysToDateString,
-  toBrusselsRfc3339,
+  getDateStringForTimestamp,
+  resolveTimeZone,
+  toZonedRfc3339,
 } from "../utils/schedule.js";
 
 const CALENDAR_API_BASE = "https://www.googleapis.com/calendar/v3";
-const PRIMARY_EVENTS_BASE = `${CALENDAR_API_BASE}/calendars/primary/events`;
+export const EMBER_DEADLINES_CALENDAR_SUMMARY = "Ember Deadlines";
 
-const brusselsDateFormatter = new Intl.DateTimeFormat("en-CA", {
-  timeZone: "Europe/Brussels",
-  year: "numeric",
-  month: "2-digit",
-  day: "2-digit",
-});
+function getCalendarEventsBase(calendarId) {
+  return `${CALENDAR_API_BASE}/calendars/${encodeURIComponent(calendarId)}/events`;
+}
 
 export class CalendarAuthError extends Error {
   constructor(
@@ -149,6 +149,7 @@ async function fetchSingleCalendarEvents(
             startDateTime: event.start.dateTime,
             endDateTime: event.end.dateTime,
             travelMinutes,
+            blockGaps: Boolean(rule?.blockGaps),
           });
         }
       }
@@ -173,18 +174,26 @@ export async function fetchUpcomingBusyEvents(
   calendarRules = {},
   options = {}
 ) {
-  const { days = 14, now = new Date() } = options;
+  const {
+    days = 14,
+    now = new Date(),
+    timeZone,
+    excludeCalendarIds = [],
+  } = options;
 
+  const excludedSet = new Set((excludeCalendarIds || []).filter(Boolean));
   const enabledEntries = Object.entries(calendarRules || {}).filter(
-    ([calendarId, rule]) => Boolean(calendarId && rule?.enabled === true)
+    ([calendarId, rule]) =>
+      Boolean(calendarId && !excludedSet.has(calendarId) && rule?.enabled === true)
   );
   if (enabledEntries.length === 0) {
     return [];
   }
 
-  const todayStr = brusselsDateFormatter.format(now);
-  const timeMin = toBrusselsRfc3339(todayStr, 0);
-  const timeMax = toBrusselsRfc3339(addDaysToDateString(todayStr, days), 0);
+  const tz = resolveTimeZone(timeZone);
+  const todayStr = getDateStringForTimestamp(now.getTime(), tz);
+  const timeMin = toZonedRfc3339(todayStr, 0, tz);
+  const timeMax = toZonedRfc3339(addDaysToDateString(todayStr, days), 0, tz);
 
   const perCalendarLists = await Promise.all(
     enabledEntries.map(([calendarId, rule]) =>
@@ -200,15 +209,26 @@ export async function fetchUpcomingBusyEvents(
   return merged;
 }
 
-export function formatDeadlineSummary(task) {
-  const size = task?.size || "M";
-  const title = typeof task?.title === "string" ? task.title.trim() : "";
-  return `[!] (${size}) ${title}`;
+export function formatCalendarDuration(minutes) {
+  if (!Number.isFinite(minutes) || minutes <= 0) return "";
+  if (minutes < 60) return `${Math.round(minutes)}m`;
+  return `${Math.round(minutes / 60)}h`;
 }
 
-export function buildDeadlineEventPayload(task) {
+export function formatDeadlineSummary(task, durationMinutesOverride = null) {
+  const mins =
+    typeof durationMinutesOverride === "number" &&
+    Number.isFinite(durationMinutesOverride)
+      ? durationMinutesOverride
+      : (SIZE_DURATIONS[task?.size] ?? 60);
+  const durationTag = formatCalendarDuration(mins);
+  const title = typeof task?.title === "string" ? task.title.trim() : "";
+  return durationTag ? `!${durationTag} ${title}` : `! ${title}`;
+}
+
+export function buildDeadlineEventPayload(task, durationMinutesOverride = null) {
   return {
-    summary: formatDeadlineSummary(task),
+    summary: formatDeadlineSummary(task, durationMinutesOverride),
     description: typeof task?.notes === "string" ? task.notes : "",
     start: {
       date: task.deadline,
@@ -221,11 +241,71 @@ export function buildDeadlineEventPayload(task) {
   };
 }
 
-export async function upsertEvent(accessToken, eventId, payload) {
+export async function ensureEmberDeadlinesCalendar(
+  accessToken,
+  existingCalendarId = null,
+  timeZone
+) {
+  if (existingCalendarId && existingCalendarId !== "primary") {
+    try {
+      const existing = await calendarRequest(
+        `${CALENDAR_API_BASE}/calendars/${encodeURIComponent(existingCalendarId)}`,
+        accessToken
+      );
+      if (existing && !existing.deleted) {
+        return existingCalendarId;
+      }
+    } catch (err) {
+      if (err instanceof CalendarAuthError) {
+        throw err;
+      }
+      if (err?.status !== 404 && err?.status !== 410) {
+        throw err;
+      }
+    }
+  }
+
+  const calendars = await fetchCalendarList(accessToken);
+  const matching = calendars.find(
+    (cal) =>
+      !cal.primary &&
+      cal.summary === EMBER_DEADLINES_CALENDAR_SUMMARY &&
+      (cal.accessRole === "owner" || cal.accessRole === "writer")
+  );
+  if (matching?.id) {
+    return matching.id;
+  }
+
+  const created = await calendarRequest(`${CALENDAR_API_BASE}/calendars`, accessToken, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      summary: EMBER_DEADLINES_CALENDAR_SUMMARY,
+      description: "Task deadlines managed by Ember.",
+      timeZone: resolveTimeZone(timeZone),
+    }),
+  });
+
+  if (!created?.id || created.id === "primary") {
+    throw new Error("Could not create Ember Deadlines sub-calendar.");
+  }
+
+  return created.id;
+}
+
+export async function upsertEvent(accessToken, calendarId, eventId, payload) {
+  if (!calendarId || calendarId === "primary") {
+    throw new Error("Refusing to write deadline events to primary calendar.");
+  }
+
+  const eventsBase = getCalendarEventsBase(calendarId);
+
   if (eventId) {
     try {
       const updated = await calendarRequest(
-        `${PRIMARY_EVENTS_BASE}/${encodeURIComponent(eventId)}`,
+        `${eventsBase}/${encodeURIComponent(eventId)}`,
         accessToken,
         {
           method: "PATCH",
@@ -243,7 +323,7 @@ export async function upsertEvent(accessToken, eventId, payload) {
     }
   }
 
-  const created = await calendarRequest(PRIMARY_EVENTS_BASE, accessToken, {
+  const created = await calendarRequest(eventsBase, accessToken, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -253,11 +333,12 @@ export async function upsertEvent(accessToken, eventId, payload) {
   return created?.id || null;
 }
 
-export async function deleteEvent(accessToken, eventId) {
-  if (!eventId) return;
+export async function deleteEvent(accessToken, calendarId, eventId) {
+  if (!calendarId || !eventId) return;
+  const eventsBase = getCalendarEventsBase(calendarId);
   try {
     await calendarRequest(
-      `${PRIMARY_EVENTS_BASE}/${encodeURIComponent(eventId)}`,
+      `${eventsBase}/${encodeURIComponent(eventId)}`,
       accessToken,
       {
         method: "DELETE",
@@ -270,11 +351,23 @@ export async function deleteEvent(accessToken, eventId) {
   }
 }
 
-export async function syncTaskCalendarEvents(accessToken, task) {
+export async function syncTaskCalendarEvents(accessToken, task, options = {}) {
+  const opts =
+    typeof options === "number" || options === null
+      ? { durationMinutesOverride: options }
+      : options || {};
+  const {
+    durationMinutesOverride = null,
+    syncDeadlinesToCalendar = false,
+    emberDeadlinesCalendarId = null,
+    timeZone,
+  } = opts;
+
   if (!task) {
     return {
       calendarWorkEventId: null,
       calendarDeadlineEventId: null,
+      emberDeadlinesCalendarId,
       changed: false,
     };
   }
@@ -283,46 +376,96 @@ export async function syncTaskCalendarEvents(accessToken, task) {
   const prevDeadlineId = task.calendarDeadlineEventId || null;
 
   if (prevWorkId) {
-    await deleteEvent(accessToken, prevWorkId);
+    await deleteEvent(accessToken, "primary", prevWorkId);
   }
 
-  if (task.completed) {
+  if (!syncDeadlinesToCalendar || task.completed || !task.deadline) {
     if (prevDeadlineId) {
-      await deleteEvent(accessToken, prevDeadlineId);
+      await deleteEvent(
+        accessToken,
+        emberDeadlinesCalendarId || "primary",
+        prevDeadlineId
+      );
     }
     return {
       calendarWorkEventId: null,
       calendarDeadlineEventId: null,
+      emberDeadlinesCalendarId,
       changed: Boolean(prevWorkId || prevDeadlineId),
     };
   }
 
-  let nextDeadlineId = prevDeadlineId;
-  if (task.deadline) {
-    const deadlinePayload = buildDeadlineEventPayload(task);
-    nextDeadlineId = await upsertEvent(
-      accessToken,
-      prevDeadlineId,
-      deadlinePayload
-    );
-  } else if (prevDeadlineId) {
-    await deleteEvent(accessToken, prevDeadlineId);
-    nextDeadlineId = null;
+  const targetCalendarId = await ensureEmberDeadlinesCalendar(
+    accessToken,
+    emberDeadlinesCalendarId,
+    timeZone
+  );
+
+  if (!emberDeadlinesCalendarId && prevDeadlineId) {
+    await deleteEvent(accessToken, "primary", prevDeadlineId);
   }
+
+  const deadlinePayload = buildDeadlineEventPayload(
+    task,
+    durationMinutesOverride
+  );
+  const nextDeadlineId = await upsertEvent(
+    accessToken,
+    targetCalendarId,
+    emberDeadlinesCalendarId ? prevDeadlineId : null,
+    deadlinePayload
+  );
 
   return {
     calendarWorkEventId: null,
     calendarDeadlineEventId: nextDeadlineId,
+    emberDeadlinesCalendarId: targetCalendarId,
     changed: Boolean(prevWorkId) || nextDeadlineId !== prevDeadlineId,
   };
 }
 
-export async function deleteTaskCalendarEvents(accessToken, task) {
+export async function deleteTaskCalendarEvents(
+  accessToken,
+  task,
+  options = {}
+) {
   if (!accessToken || !task) return;
+  const { emberDeadlinesCalendarId = null } = options || {};
   if (task.calendarWorkEventId) {
-    await deleteEvent(accessToken, task.calendarWorkEventId);
+    await deleteEvent(accessToken, "primary", task.calendarWorkEventId);
   }
   if (task.calendarDeadlineEventId) {
-    await deleteEvent(accessToken, task.calendarDeadlineEventId);
+    await deleteEvent(
+      accessToken,
+      emberDeadlinesCalendarId || "primary",
+      task.calendarDeadlineEventId
+    );
   }
+}
+
+export async function clearAllSyncedDeadlineEvents(
+  accessToken,
+  tasks = [],
+  emberDeadlinesCalendarId = null
+) {
+  if (!accessToken || !Array.isArray(tasks) || tasks.length === 0) {
+    return [];
+  }
+
+  const updates = [];
+  for (const task of tasks) {
+    if (!task) continue;
+    if (!task.calendarDeadlineEventId && !task.calendarWorkEventId) continue;
+    await deleteTaskCalendarEvents(accessToken, task, {
+      emberDeadlinesCalendarId,
+    });
+    updates.push({
+      id: task.id,
+      updates: {
+        calendarWorkEventId: null,
+        calendarDeadlineEventId: null,
+      },
+    });
+  }
+  return updates;
 }

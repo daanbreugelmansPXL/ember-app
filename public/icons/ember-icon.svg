@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <radialGradient id="glow" cx="50%" cy="55%" r="48%">
+      <stop offset="0%" stop-color="#f97316" stop-opacity="0.28" />
+      <stop offset="100%" stop-color="#07090e" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="flameOuter" x1="256" y1="96" x2="256" y2="416" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fbbf24" />
+      <stop offset="48%" stop-color="#fb923c" />
+      <stop offset="100%" stop-color="#ea580c" />
+    </linearGradient>
+    <linearGradient id="flameInner" x1="256" y1="210" x2="256" y2="392" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fef3c7" />
+      <stop offset="100%" stop-color="#f59e0b" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="#07090e" />
+  <circle cx="256" cy="272" r="220" fill="url(#glow)" />
+  <path
+    d="M266 96C266 96 364 176 364 276C364 348 315.7 408 256 408C196.3 408 148 348 148 276C148 232 169 194 190 170C192 204 210 220 218 220C208 176 232 132 266 96Z"
+    fill="url(#flameOuter)"
+  />
+  <path
+    d="M258 224C258 224 306 266 306 318C306 356 283.6 384 256 384C228.4 384 206 356 206 318C206 290 220 264 236 248C238 268 248 276 254 276C248 256 250 238 258 224Z"
+    fill="url(#flameInner)"
+  />
+</svg>

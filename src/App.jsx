@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { onAuthStateChanged } from "firebase/auth";
 import { doc, onSnapshot } from "firebase/firestore";
-import { Loader2 } from "lucide-react";
+import { AlertTriangle, Loader2, Unplug, X } from "lucide-react";
 import {
   auth,
   db,
@@ -25,33 +25,37 @@ import {
   batchRestoreTasks,
   batchUpdateTasks,
   createTaskDoc,
+  fetchRecentCompletedTasks,
   serverTimestamp,
-  subscribeToTasks,
+  subscribeToActiveTasks,
   updateTaskDoc,
 } from "./services/firestoreTasks";
+import { runNinetyDayRollup } from "./services/statsRollup";
 import {
   CalendarAuthError,
+  clearAllSyncedDeadlineEvents,
   deleteTaskCalendarEvents,
   fetchCalendarList,
   fetchUpcomingBusyEvents,
   syncTaskCalendarEvents,
 } from "./services/googleCalendar";
 import { computeRadar } from "./utils/radarEngine";
+import { selectTopQuests } from "./utils/questScorer";
 import {
-  computeAllSchedules,
-  computeAutoFit,
-  computeBlockSchedule,
-  getExpiredTaskIdsForCleanup,
-  getSlotKey,
-  isTimestampTodayInBrussels,
-  sortBlockTasks,
+  buildSubtaskMetrics,
+  getParentIdsWithSubtasks,
+  isActionableTask,
+  isTimestampToday,
 } from "./utils/schedule";
 import { LoginScreen } from "./components/LoginScreen";
 import { Header } from "./components/Header";
 import { Sidebar } from "./components/Sidebar";
-import { TaskList } from "./components/TaskList";
+import { HorizonStrip } from "./components/HorizonStrip";
+import { QuestBoard } from "./components/QuestBoard";
+import { TaskSections } from "./components/TaskSections";
+import { CommandDock } from "./components/CommandDock";
 import { TaskModal } from "./components/TaskModal";
-import { BlockFullModal } from "./components/BlockFullModal";
+import { RadarDrawer } from "./components/RadarDrawer";
 import { SettingsModal } from "./components/SettingsModal";
 import { StatusToast } from "./components/StatusToast";
 import { UndoToast } from "./components/UndoToast";
@@ -70,24 +74,26 @@ export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const [profile, setProfile] = useState(null);
 
-  const [tasks, setTasks] = useState([]);
+  const [activeTasksList, setActiveTasksList] = useState([]);
+  const [recentCompletedTasks, setRecentCompletedTasks] = useState([]);
+  const [activeTasksLoaded, setActiveTasksLoaded] = useState(false);
+  const [recentCompletedLoaded, setRecentCompletedLoaded] = useState(false);
   const [isLoadingTasks, setIsLoadingTasks] = useState(false);
   const [tasksError, setTasksError] = useState("");
   const [busyTaskIds, setBusyTaskIds] = useState(() => new Set());
 
-  const [activeView, setActiveView] = useState("active");
+  const [activeMode, setActiveMode] = useState("cockpit");
+  const [questLogTab, setQuestLogTab] = useState("active");
   const [selectedCategory, setSelectedCategory] = useState("ALL");
+  const [energyFilter, setEnergyFilter] = useState("all");
   const [collapsedParentIds, setCollapsedParentIds] = useState(() => new Set());
-
-  const [highlightedTaskId, setHighlightedTaskId] = useState(null);
-  const [scrollToTaskId, setScrollToTaskId] = useState(null);
-  const highlightTimerRef = useRef(null);
 
   const [isCompletedPulsing, setIsCompletedPulsing] = useState(false);
   const pulseTimerRef = useRef(null);
 
   const [calendarConnected, setCalendarConnected] = useState(false);
   const [isCheckingCalendar, setIsCheckingCalendar] = useState(false);
+  const [isLoadingCalendarEvents, setIsLoadingCalendarEvents] = useState(false);
   const [calendarEvents, setCalendarEvents] = useState([]);
   const [calendarError, setCalendarError] = useState("");
   const [statusToast, setStatusToast] = useState(null);
@@ -95,6 +101,7 @@ export default function App() {
   const callbackHandledRef = useRef(false);
   const persistedSettingsKeyRef = useRef(null);
 
+  const [radarDrawerDate, setRadarDrawerDate] = useState(null);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isSavingSettings, setIsSavingSettings] = useState(false);
 
@@ -105,51 +112,82 @@ export default function App() {
   const [isSavingModal, setIsSavingModal] = useState(false);
   const savingRef = useRef(false);
 
-  const [pendingBlockAction, setPendingBlockAction] = useState(null);
-  const [isApplyingBlockAction, setIsApplyingBlockAction] = useState(false);
-
-  const [swapSourceId, setSwapSourceId] = useState(null);
   const [undoToast, setUndoToast] = useState(null);
   const undoTimerRef = useRef(null);
-  const cleanedUpUidRef = useRef(null);
+  const rolledUpUidRef = useRef(null);
+
+  const tasks = useMemo(() => {
+    const byId = new Map();
+    for (const task of recentCompletedTasks) {
+      if (task?.id) byId.set(task.id, task);
+    }
+    for (const task of activeTasksList) {
+      if (task?.id) byId.set(task.id, task);
+    }
+    return Array.from(byId.values());
+  }, [activeTasksList, recentCompletedTasks]);
+
+  const parentIdsWithSubtasks = useMemo(
+    () => getParentIdsWithSubtasks(tasks),
+    [tasks]
+  );
+
+  const subtaskMetrics = useMemo(() => buildSubtaskMetrics(tasks), [tasks]);
 
   const activeTasks = useMemo(
     () => tasks.filter((t) => !t.completed),
     [tasks]
   );
 
-  const unscheduledTasks = useMemo(
-    () => tasks.filter((t) => !t.completed && (!t.workDate || !t.timeBlock)),
-    [tasks]
-  );
-
-  const completedTodayTasks = useMemo(
+  const actionableActiveTasks = useMemo(
     () =>
-      tasks.filter(
-        (t) => t.completed && isTimestampTodayInBrussels(t.completedAtMs)
-      ),
-    [tasks]
+      activeTasks.filter((t) => isActionableTask(t, parentIdsWithSubtasks)),
+    [activeTasks, parentIdsWithSubtasks]
   );
 
   const { settings: userSettings, needsPersist: settingsNeedPersist } =
     useMemo(
-      () => normalizeUserSettings(profile?.settings, { prunePastBlocks: true }),
+      () => normalizeUserSettings(profile?.settings),
       [profile?.settings]
     );
 
-  // Radar engine output (ready for 1.5B dashboard & Shift Simulator)
+  const completedTodayTasks = useMemo(
+    () =>
+      tasks.filter(
+        (t) => t.completed && isTimestampToday(t.completedAtMs, userSettings.timeZone)
+      ),
+    [tasks, userSettings.timeZone]
+  );
+
+  const actionableCompletedTodayTasks = useMemo(
+    () =>
+      completedTodayTasks.filter((t) =>
+        isActionableTask(t, parentIdsWithSubtasks)
+      ),
+    [completedTodayTasks, parentIdsWithSubtasks]
+  );
+
   const radarData = useMemo(
     () =>
       computeRadar({
         events: calendarEvents,
         tasks,
         settings: userSettings,
+        timeZone: userSettings.timeZone,
       }),
     [calendarEvents, tasks, userSettings]
   );
-  void radarData;
 
-  const scheduleMap = useMemo(() => computeAllSchedules(tasks), [tasks]);
+  const questBoardData = useMemo(
+    () =>
+      selectTopQuests({
+        tasks,
+        radarData,
+        selectedCategory: "ALL",
+        energyFilter,
+      }),
+    [energyFilter, radarData, tasks]
+  );
 
   const setTasksBusy = useCallback((ids, busy) => {
     setBusyTaskIds((prev) => {
@@ -186,33 +224,9 @@ export default function App() {
   useEffect(() => {
     return () => {
       clearUndoTimer();
-      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
       if (pulseTimerRef.current) clearTimeout(pulseTimerRef.current);
     };
   }, [clearUndoTimer]);
-
-  // Smooth scroll and temporary Ember highlight after Jump-to-Task
-  useEffect(() => {
-    if (activeView !== "active" || !scrollToTaskId) return;
-
-    const frameId = requestAnimationFrame(() => {
-      const el = document.getElementById(`ember-task-card-${scrollToTaskId}`);
-      if (el) {
-        el.scrollIntoView({ behavior: "smooth", block: "center" });
-      }
-      setScrollToTaskId(null);
-
-      if (highlightTimerRef.current) {
-        clearTimeout(highlightTimerRef.current);
-      }
-      highlightTimerRef.current = setTimeout(() => {
-        setHighlightedTaskId(null);
-        highlightTimerRef.current = null;
-      }, 1500);
-    });
-
-    return () => cancelAnimationFrame(frameId);
-  }, [activeView, scrollToTaskId]);
 
   useEffect(() => {
     if (callbackHandledRef.current) return;
@@ -303,21 +317,24 @@ export default function App() {
       }
 
       if (!firebaseUser) {
-        cleanedUpUidRef.current = null;
+        rolledUpUidRef.current = null;
         persistedSettingsKeyRef.current = null;
         clearCalendarTokenCache();
         setUser(null);
         setProfile(null);
-        setTasks([]);
+        setActiveTasksList([]);
+        setRecentCompletedTasks([]);
+        setActiveTasksLoaded(false);
+        setRecentCompletedLoaded(false);
         setCalendarEvents([]);
         setCalendarConnected(false);
         setIsCheckingCalendar(false);
+        setIsLoadingCalendarEvents(false);
         setIsLoadingTasks(false);
         setCalendarError("");
         setTasksError("");
-        setSwapSourceId(null);
         setTaskModalState(null);
-        setPendingBlockAction(null);
+        setRadarDrawerDate(null);
         setIsSettingsOpen(false);
         setAuthReady(true);
         return;
@@ -325,6 +342,8 @@ export default function App() {
 
       setUser(firebaseUser);
       setAuthReady(true);
+      setActiveTasksLoaded(false);
+      setRecentCompletedLoaded(false);
       setIsLoadingTasks(true);
       setTasksError("");
 
@@ -369,25 +388,33 @@ export default function App() {
         }
       );
 
-      unsubscribeTasks = subscribeToTasks(
+      unsubscribeTasks = subscribeToActiveTasks(
         firebaseUser.uid,
-        (nextTasks) => {
-          setTasks(nextTasks);
+        (nextActiveTasks) => {
+          setActiveTasksList(nextActiveTasks);
+          setActiveTasksLoaded(true);
           setIsLoadingTasks(false);
-
-          if (cleanedUpUidRef.current !== firebaseUser.uid) {
-            cleanedUpUidRef.current = firebaseUser.uid;
-            const expiredIds = getExpiredTaskIdsForCleanup(nextTasks);
-            if (expiredIds.length > 0) {
-              batchDeleteTasks(firebaseUser.uid, expiredIds).catch(() => {});
-            }
-          }
         },
         (err) => {
           setTasksError(err?.message || "Failed to load tasks from Firestore.");
+          setActiveTasksLoaded(true);
           setIsLoadingTasks(false);
         }
       );
+
+      fetchRecentCompletedTasks(firebaseUser.uid, 30)
+        .then((recent) => {
+          if (!cancelled) {
+            setRecentCompletedTasks(recent);
+            setRecentCompletedLoaded(true);
+          }
+        })
+        .catch((err) => {
+          if (!cancelled) {
+            console.error("Failed to fetch recent completed tasks:", err);
+            setRecentCompletedLoaded(true);
+          }
+        });
     });
 
     return () => {
@@ -399,14 +426,80 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (!user || !activeTasksLoaded || !recentCompletedLoaded) return;
+    if (rolledUpUidRef.current === user.uid) return;
+    rolledUpUidRef.current = user.uid;
+
+    runNinetyDayRollup(user.uid, {
+      activeTasks: activeTasksList,
+      recentCompletedTasks,
+      timeZone: userSettings.timeZone,
+    }).catch((err) => {
+      console.error("90-day task roll-up failed:", err);
+    });
+  }, [
+    activeTasksList,
+    activeTasksLoaded,
+    recentCompletedLoaded,
+    recentCompletedTasks,
+    user,
+    userSettings.timeZone,
+  ]);
+
+  const refreshCalendarEvents = useCallback(async () => {
     if (!user || !calendarConnected) {
       setCalendarEvents([]);
+      return;
+    }
+
+    setIsLoadingCalendarEvents(true);
+    try {
+      const res = await runWithCalendarToken((token) =>
+        fetchUpcomingBusyEvents(token, userSettings.calendarRules, {
+          timeZone: userSettings.timeZone,
+          excludeCalendarIds: userSettings.emberDeadlinesCalendarId
+            ? [userSettings.emberDeadlinesCalendarId]
+            : [],
+        })
+      );
+      if (res.skipped) {
+        setCalendarEvents([]);
+      } else {
+        setCalendarEvents(Array.isArray(res.value) ? res.value : []);
+        setCalendarError("");
+      }
+    } catch (err) {
+      setCalendarError(
+        err?.message || "Could not load upcoming Google Calendar events."
+      );
+    } finally {
+      setIsLoadingCalendarEvents(false);
+    }
+  }, [
+    calendarConnected,
+    runWithCalendarToken,
+    user,
+    userSettings.calendarRules,
+    userSettings.emberDeadlinesCalendarId,
+    userSettings.timeZone,
+  ]);
+
+  useEffect(() => {
+    if (!user || !calendarConnected) {
+      setCalendarEvents([]);
+      setIsLoadingCalendarEvents(false);
       return undefined;
     }
 
     let cancelled = false;
+    setIsLoadingCalendarEvents(true);
     runWithCalendarToken((token) =>
-      fetchUpcomingBusyEvents(token, userSettings.calendarRules)
+      fetchUpcomingBusyEvents(token, userSettings.calendarRules, {
+        timeZone: userSettings.timeZone,
+        excludeCalendarIds: userSettings.emberDeadlinesCalendarId
+          ? [userSettings.emberDeadlinesCalendarId]
+          : [],
+      })
     )
       .then((res) => {
         if (cancelled) return;
@@ -421,32 +514,69 @@ export default function App() {
         setCalendarError(
           err?.message || "Could not load upcoming Google Calendar events."
         );
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setIsLoadingCalendarEvents(false);
+        }
       });
 
     return () => {
       cancelled = true;
     };
-  }, [calendarConnected, runWithCalendarToken, user, userSettings.calendarRules]);
+  }, [
+    calendarConnected,
+    runWithCalendarToken,
+    user,
+    userSettings.calendarRules,
+    userSettings.emberDeadlinesCalendarId,
+    userSettings.timeZone,
+  ]);
 
   const syncCalendarForTargets = useCallback(
     async (uid, nextTasksList, targetTaskIds = []) => {
       const targetIdSet = new Set(targetTaskIds.filter(Boolean));
       const tasksToSync = nextTasksList.filter((task) => {
         if (!targetIdSet.has(task.id)) return false;
-        return Boolean(
-          (!task.completed && task.deadline) ||
-            task.calendarDeadlineEventId ||
-            task.calendarWorkEventId
+        const hasExistingEvent = Boolean(
+          task.calendarDeadlineEventId || task.calendarWorkEventId
         );
+        if (!userSettings.syncDeadlinesToCalendar) {
+          return hasExistingEvent;
+        }
+        return Boolean((!task.completed && task.deadline) || hasExistingEvent);
       });
 
       if (tasksToSync.length === 0) return;
 
+      const nextMetrics = buildSubtaskMetrics(nextTasksList);
+
       try {
         const res = await runWithCalendarToken(async (token) => {
           const idUpdates = [];
+          let resolvedCalendarId =
+            userSettings.emberDeadlinesCalendarId || null;
+
           for (const task of tasksToSync) {
-            const result = await syncTaskCalendarEvents(token, task);
+            const parentMetrics = !task.parentId
+              ? nextMetrics.get(task.id)
+              : null;
+            const durationOverride =
+              parentMetrics && parentMetrics.total > 0
+                ? parentMetrics.remainingMinutes
+                : null;
+            const result = await syncTaskCalendarEvents(token, task, {
+              durationMinutesOverride: durationOverride,
+              syncDeadlinesToCalendar: userSettings.syncDeadlinesToCalendar,
+              emberDeadlinesCalendarId: resolvedCalendarId,
+              timeZone: userSettings.timeZone,
+            });
+            if (
+              result.emberDeadlinesCalendarId &&
+              result.emberDeadlinesCalendarId !== resolvedCalendarId
+            ) {
+              resolvedCalendarId = result.emberDeadlinesCalendarId;
+            }
             if (result.changed) {
               idUpdates.push({
                 id: task.id,
@@ -457,13 +587,22 @@ export default function App() {
               });
             }
           }
-          return idUpdates;
+          return { idUpdates, resolvedCalendarId };
         });
 
         if (res.skipped) return;
 
-        if (res.value && res.value.length > 0) {
-          await batchUpdateTasks(uid, res.value);
+        if (res.value?.idUpdates?.length > 0) {
+          await batchUpdateTasks(uid, res.value.idUpdates);
+        }
+        if (
+          res.value?.resolvedCalendarId &&
+          res.value.resolvedCalendarId !== userSettings.emberDeadlinesCalendarId
+        ) {
+          await saveUserSettings(uid, {
+            ...userSettings,
+            emberDeadlinesCalendarId: res.value.resolvedCalendarId,
+          });
         }
         setCalendarError("");
       } catch (err) {
@@ -472,7 +611,7 @@ export default function App() {
         );
       }
     },
-    [runWithCalendarToken]
+    [runWithCalendarToken, userSettings]
   );
 
   const handleLogin = async () => {
@@ -539,8 +678,39 @@ export default function App() {
           await batchUpdateTasks(user.uid, taskUpdates);
         }
 
+        setRecentCompletedTasks((prev) =>
+          prev.map((t) =>
+            renameMap.has(t.category)
+              ? { ...t, category: renameMap.get(t.category) }
+              : t
+          )
+        );
+
         if (selectedCategory !== "ALL" && renameMap.has(selectedCategory)) {
           setSelectedCategory(renameMap.get(selectedCategory));
+        }
+      }
+
+      if (
+        userSettings.syncDeadlinesToCalendar &&
+        !saved.syncDeadlinesToCalendar &&
+        calendarConnected
+      ) {
+        try {
+          const clearedRes = await runWithCalendarToken((token) =>
+            clearAllSyncedDeadlineEvents(
+              token,
+              tasks,
+              userSettings.emberDeadlinesCalendarId
+            )
+          );
+          if (!clearedRes.skipped && clearedRes.value?.length > 0) {
+            await batchUpdateTasks(user.uid, clearedRes.value);
+          }
+        } catch (err) {
+          setCalendarError(
+            err?.message || "Could not clear synced Ember Deadlines events."
+          );
         }
       }
 
@@ -567,18 +737,20 @@ export default function App() {
   const handleLogout = async () => {
     clearUndoTimer();
     setUndoToast(null);
-    cleanedUpUidRef.current = null;
+    rolledUpUidRef.current = null;
     persistedSettingsKeyRef.current = null;
     clearCalendarTokenCache();
     await logoutUser();
     setCalendarConnected(false);
     setCalendarEvents([]);
-    setTasks([]);
+    setActiveTasksList([]);
+    setRecentCompletedTasks([]);
+    setActiveTasksLoaded(false);
+    setRecentCompletedLoaded(false);
     setCalendarError("");
     setTasksError("");
-    setSwapSourceId(null);
     setTaskModalState(null);
-    setPendingBlockAction(null);
+    setRadarDrawerDate(null);
     setIsSettingsOpen(false);
   };
 
@@ -594,210 +766,45 @@ export default function App() {
     });
   }, []);
 
-  const handleJumpToTask = useCallback(
-    (task) => {
-      if (!task) return;
-      if (task.parentId) {
-        setCollapsedParentIds((prev) => {
-          if (!prev.has(task.parentId)) return prev;
-          const next = new Set(prev);
-          next.delete(task.parentId);
-          return next;
-        });
-      }
-
-      if (selectedCategory !== "ALL") {
-        const parentTask = task.parentId
-          ? tasks.find((t) => t.id === task.parentId)
-          : null;
-        const visibleUnderFilter =
-          task.category === selectedCategory ||
-          (parentTask && !parentTask.completed && parentTask.category === selectedCategory);
-        if (!visibleUnderFilter) {
-          setSelectedCategory("ALL");
-        }
-      }
-
-      setActiveView("active");
-      setHighlightedTaskId(task.id);
-      setScrollToTaskId(task.id);
-    },
-    [selectedCategory, tasks]
-  );
-
-  const commitSaveTask = async ({
-    editingTask,
-    formData,
-    order,
-    oldSlotKey,
-    newSlotKey,
-    extraAdjustments = [],
-    onFirestoreCommitted,
-  }) => {
-    if (!user) return;
-
-    const adjMap = new Map(
-      extraAdjustments.map((adj) => [adj.taskId, adj.durationOverride])
-    );
-
-    const taskKey = editingTask ? editingTask.id : "__new__";
-    const resolvedDurationOverride = adjMap.has(taskKey)
-      ? adjMap.get(taskKey)
-      : formData.durationOverride;
-
-    let savedTask;
-    if (editingTask) {
-      const updates = {
-        title: formData.title,
-        notes: formData.notes,
-        calendarPrefix: editingTask.parentId ? formData.calendarPrefix : null,
-        category: formData.category,
-        size: formData.size,
-        workDate: formData.workDate,
-        timeBlock: formData.timeBlock,
-        order,
-        durationOverride: resolvedDurationOverride,
-        deadline: formData.deadline,
-      };
-      await updateTaskDoc(user.uid, editingTask.id, updates);
-      savedTask = { ...editingTask, ...updates };
-    } else {
-      savedTask = await createTaskDoc(user.uid, {
-        ...formData,
-        order,
-        durationOverride: resolvedDurationOverride,
-      });
-    }
-
-    const otherAdjustmentUpdates = extraAdjustments
-      .filter((adj) => adj.taskId !== "__new__" && adj.taskId !== editingTask?.id)
-      .map((adj) => ({
-        id: adj.taskId,
-        updates: { durationOverride: adj.durationOverride },
-      }));
-
-    if (otherAdjustmentUpdates.length > 0) {
-      await batchUpdateTasks(user.uid, otherAdjustmentUpdates);
-    }
-
-    if (onFirestoreCommitted) {
-      onFirestoreCommitted();
-    }
-
-    const nextTasksList = editingTask
-      ? tasks.map((t) => {
-          if (t.id === savedTask.id) return savedTask;
-          if (adjMap.has(t.id)) {
-            return { ...t, durationOverride: adjMap.get(t.id) };
-          }
-          return t;
-        })
-      : [
-          ...tasks.map((t) =>
-            adjMap.has(t.id)
-              ? { ...t, durationOverride: adjMap.get(t.id) }
-              : t
-          ),
-          savedTask,
-        ];
-
-    const childIdsToSync =
-      editingTask && editingTask.title !== formData.title
-        ? nextTasksList
-            .filter((t) => t.parentId === savedTask.id && !t.completed)
-            .map((t) => t.id)
-        : [];
-
-    const affectedIds = [
-      savedTask.id,
-      ...childIdsToSync,
-      ...otherAdjustmentUpdates.map((entry) => entry.id),
-    ];
-    const affectedSlots = [oldSlotKey, newSlotKey].filter(Boolean);
-
-    await syncCalendarForTargets(user.uid, nextTasksList, affectedIds, affectedSlots);
-  };
-
   const handleSaveTaskFromModal = async (formData) => {
     if (!user || savingRef.current) return;
     const editingTask = taskModalState?.editingTask || null;
-    const oldSlotKey = editingTask
-      ? getSlotKey(editingTask.workDate, editingTask.timeBlock)
-      : null;
-    const newSlotKey = getSlotKey(formData.workDate, formData.timeBlock);
-
-    let order = 0;
-    if (newSlotKey) {
-      if (editingTask && newSlotKey === oldSlotKey) {
-        order = editingTask.order ?? 0;
-      } else {
-        const existingActiveInBlock = tasks.filter(
-          (t) =>
-            !t.completed &&
-            t.id !== editingTask?.id &&
-            getSlotKey(t.workDate, t.timeBlock) === newSlotKey
-        );
-        order =
-          existingActiveInBlock.length === 0
-            ? 0
-            : Math.max(...existingActiveInBlock.map((t) => t.order ?? 0)) + 1;
-      }
-    }
-
-    // Strict pre-save capacity check against active tasks only
-    if (newSlotKey && !editingTask?.completed) {
-      const candidateTask = {
-        ...(editingTask || {}),
-        ...formData,
-        id: editingTask?.id || "__new__",
-        order,
-        completed: false,
-        createdAtMs: editingTask?.createdAtMs ?? Date.now(),
-      };
-
-      const blockTasks = [
-        ...tasks.filter(
-          (t) =>
-            !t.completed &&
-            t.id !== editingTask?.id &&
-            getSlotKey(t.workDate, t.timeBlock) === newSlotKey
-        ),
-        candidateTask,
-      ];
-
-      const scheduleCheck = computeBlockSchedule(blockTasks, formData.timeBlock);
-      if (!scheduleCheck.fits) {
-        const autoFit = computeAutoFit(blockTasks, formData.timeBlock);
-        setPendingBlockAction({
-          type: "save",
-          editingTask,
-          formData,
-          order,
-          oldSlotKey,
-          newSlotKey,
-          overflowResults: [autoFit],
-          canAutoFit: autoFit.possible,
-        });
-        return;
-      }
-    }
 
     savingRef.current = true;
     setIsSavingModal(true);
     setTasksError("");
+
     try {
-      await commitSaveTask({
-        editingTask,
-        formData,
-        order,
-        oldSlotKey,
-        newSlotKey,
-        onFirestoreCommitted: () => {
-          setTaskModalState(null);
-          setIsSavingModal(false);
-          savingRef.current = false;
-        },
-      });
+      let savedTask;
+      if (editingTask) {
+        const updates = {
+          title: formData.title,
+          notes: formData.notes,
+          category: formData.category,
+          size: formData.size,
+          priority: formData.priority,
+          deadline: formData.deadline,
+        };
+        await updateTaskDoc(user.uid, editingTask.id, updates);
+        savedTask = { ...editingTask, ...updates };
+      } else {
+        savedTask = await createTaskDoc(user.uid, formData);
+      }
+
+      setTaskModalState(null);
+      setIsSavingModal(false);
+      savingRef.current = false;
+
+      const nextTasksList = editingTask
+        ? tasks.map((t) => (t.id === savedTask.id ? savedTask : t))
+        : [...tasks, savedTask];
+
+      const targetIds = [savedTask.id];
+      if (savedTask.parentId) {
+        targetIds.push(savedTask.parentId);
+      }
+
+      await syncCalendarForTargets(user.uid, nextTasksList, targetIds);
     } catch (err) {
       setTasksError(err?.message || "Could not save task.");
       setIsSavingModal(false);
@@ -805,263 +812,26 @@ export default function App() {
     }
   };
 
-  const handleExecuteSwap = async (targetTaskId) => {
-    if (!user || !swapSourceId) return;
-    const taskA = tasks.find((t) => t.id === swapSourceId);
-    const taskB = tasks.find((t) => t.id === targetTaskId);
-
-    if (
-      !taskA ||
-      !taskB ||
-      taskA.id === taskB.id ||
-      taskA.completed ||
-      taskB.completed
-    ) {
-      setSwapSourceId(null);
-      return;
-    }
-
-    const slotA = getSlotKey(taskA.workDate, taskA.timeBlock);
-    const slotB = getSlotKey(taskB.workDate, taskB.timeBlock);
-    if (!slotA || !slotB) {
-      setSwapSourceId(null);
-      return;
-    }
-
-    const sameBlock = slotA === slotB;
-    const blockATasks = sortBlockTasks(
-      tasks.filter(
-        (t) => !t.completed && getSlotKey(t.workDate, t.timeBlock) === slotA
-      )
-    );
-    const blockBTasks = sameBlock
-      ? blockATasks
-      : sortBlockTasks(
-          tasks.filter(
-            (t) => !t.completed && getSlotKey(t.workDate, t.timeBlock) === slotB
-          )
-        );
-
-    const normalizedOrderMap = new Map();
-    blockATasks.forEach((t, idx) => normalizedOrderMap.set(t.id, idx));
-    if (!sameBlock) {
-      blockBTasks.forEach((t, idx) => normalizedOrderMap.set(t.id, idx));
-    }
-
-    const orderA = normalizedOrderMap.get(taskA.id) ?? 0;
-    const orderB = normalizedOrderMap.get(taskB.id) ?? 0;
-
-    const updatesMap = new Map();
-    for (const t of blockATasks) {
-      updatesMap.set(t.id, { order: normalizedOrderMap.get(t.id) });
-    }
-    if (!sameBlock) {
-      for (const t of blockBTasks) {
-        updatesMap.set(t.id, { order: normalizedOrderMap.get(t.id) });
-      }
-    }
-
-    updatesMap.set(taskA.id, {
-      workDate: taskB.workDate,
-      timeBlock: taskB.timeBlock,
-      order: orderB,
-      ...(sameBlock ? {} : { durationOverride: null }),
-    });
-
-    updatesMap.set(taskB.id, {
-      workDate: taskA.workDate,
-      timeBlock: taskA.timeBlock,
-      order: orderA,
-      ...(sameBlock ? {} : { durationOverride: null }),
-    });
-
-    const simulatedTasks = tasks.map((t) => {
-      const upd = updatesMap.get(t.id);
-      return upd ? { ...t, ...upd } : t;
-    });
-
-    const overflowResults = [];
-    if (!sameBlock) {
-      const postBlockA = simulatedTasks.filter(
-        (t) => !t.completed && getSlotKey(t.workDate, t.timeBlock) === slotA
-      );
-      const checkA = computeBlockSchedule(postBlockA, taskA.timeBlock);
-      if (!checkA.fits) {
-        overflowResults.push(computeAutoFit(postBlockA, taskA.timeBlock));
-      }
-
-      const postBlockB = simulatedTasks.filter(
-        (t) => !t.completed && getSlotKey(t.workDate, t.timeBlock) === slotB
-      );
-      const checkB = computeBlockSchedule(postBlockB, taskB.timeBlock);
-      if (!checkB.fits) {
-        overflowResults.push(computeAutoFit(postBlockB, taskB.timeBlock));
-      }
-    }
-
-    const swapEntries = Array.from(updatesMap.entries()).map(([id, updates]) => ({
-      id,
-      updates,
-    }));
-    const affectedSlotKeys = sameBlock ? [slotA] : [slotA, slotB];
-
-    if (overflowResults.length > 0) {
-      setPendingBlockAction({
-        type: "swap",
-        taskA,
-        taskB,
-        swapEntries,
-        simulatedTasks,
-        affectedSlotKeys,
-        overflowResults,
-        canAutoFit: overflowResults.every((res) => res.possible),
-      });
-      return;
-    }
-
-    setTasksBusy([taskA.id, taskB.id], true);
-    setTasksError("");
-    try {
-      await batchUpdateTasks(user.uid, swapEntries);
-      setSwapSourceId(null);
-      await syncCalendarForTargets(
-        user.uid,
-        simulatedTasks,
-        [taskA.id, taskB.id],
-        affectedSlotKeys
-      );
-    } catch (err) {
-      setTasksError(err?.message || "Could not swap tasks.");
-    } finally {
-      setTasksBusy([taskA.id, taskB.id], false);
-    }
-  };
-
-  const handleConfirmAutoFit = async () => {
-    if (!user || !pendingBlockAction) return;
-    setIsApplyingBlockAction(true);
-    setTasksError("");
-
-    const allAdjustments = pendingBlockAction.overflowResults.flatMap(
-      (res) => res.adjustments || []
-    );
-
-    try {
-      if (pendingBlockAction.type === "save") {
-        await commitSaveTask({
-          editingTask: pendingBlockAction.editingTask,
-          formData: pendingBlockAction.formData,
-          order: pendingBlockAction.order,
-          oldSlotKey: pendingBlockAction.oldSlotKey,
-          newSlotKey: pendingBlockAction.newSlotKey,
-          extraAdjustments: allAdjustments,
-          onFirestoreCommitted: () => {
-            setPendingBlockAction(null);
-            setTaskModalState(null);
-          },
-        });
-      } else if (pendingBlockAction.type === "swap") {
-        const entryMap = new Map(
-          pendingBlockAction.swapEntries.map((entry) => [
-            entry.id,
-            { ...entry.updates },
-          ])
-        );
-
-        for (const adj of allAdjustments) {
-          const existing = entryMap.get(adj.taskId) || {};
-          entryMap.set(adj.taskId, {
-            ...existing,
-            durationOverride: adj.durationOverride,
-          });
-        }
-
-        const finalEntries = Array.from(entryMap.entries()).map(
-          ([id, updates]) => ({ id, updates })
-        );
-        const adjMap = new Map(
-          allAdjustments.map((adj) => [adj.taskId, adj.durationOverride])
-        );
-
-        const finalTasks = pendingBlockAction.simulatedTasks.map((t) =>
-          adjMap.has(t.id) ? { ...t, durationOverride: adjMap.get(t.id) } : t
-        );
-
-        await batchUpdateTasks(user.uid, finalEntries);
-        setPendingBlockAction(null);
-        setSwapSourceId(null);
-
-        await syncCalendarForTargets(
-          user.uid,
-          finalTasks,
-          [pendingBlockAction.taskA.id, pendingBlockAction.taskB.id],
-          pendingBlockAction.affectedSlotKeys
-        );
-      } else if (pendingBlockAction.type === "reopen") {
-        const targetTask = pendingBlockAction.task;
-        const adjMap = new Map(
-          allAdjustments.map((adj) => [adj.taskId, adj.durationOverride])
-        );
-
-        const entries = allAdjustments.map((adj) => ({
-          id: adj.taskId,
-          updates:
-            adj.taskId === targetTask.id
-              ? {
-                  completed: false,
-                  completedAt: null,
-                  durationOverride: adj.durationOverride,
-                }
-              : { durationOverride: adj.durationOverride },
-        }));
-
-        const finalTasks = tasks.map((t) => {
-          if (t.id === targetTask.id) {
-            return {
-              ...t,
-              completed: false,
-              completedAt: null,
-              completedAtMs: null,
-              durationOverride: adjMap.has(t.id)
-                ? adjMap.get(t.id)
-                : t.durationOverride,
-            };
-          }
-          if (adjMap.has(t.id)) {
-            return { ...t, durationOverride: adjMap.get(t.id) };
-          }
-          return t;
-        });
-
-        await batchUpdateTasks(user.uid, entries);
-        setPendingBlockAction(null);
-
-        await syncCalendarForTargets(
-          user.uid,
-          finalTasks,
-          [targetTask.id, ...allAdjustments.map((a) => a.taskId)],
-          pendingBlockAction.slotKey ? [pendingBlockAction.slotKey] : []
-        );
-      }
-    } catch (err) {
-      setTasksError(err?.message || "Could not apply Auto-fit.");
-    } finally {
-      setIsApplyingBlockAction(false);
-    }
-  };
-
   const completeSingleTaskAndClearCalendar = useCallback(
     async (taskToComplete) => {
       if (!user || !taskToComplete) return;
-
-      if (swapSourceId === taskToComplete.id) {
-        setSwapSourceId(null);
-      }
 
       await updateTaskDoc(user.uid, taskToComplete.id, {
         completed: true,
         completedAt: serverTimestamp(),
       });
+
+      const completedTaskSnapshot = {
+        ...taskToComplete,
+        completed: true,
+        completedAtMs: Date.now(),
+        calendarWorkEventId: null,
+        calendarDeadlineEventId: null,
+      };
+      setRecentCompletedTasks((prev) => [
+        completedTaskSnapshot,
+        ...prev.filter((t) => t.id !== taskToComplete.id),
+      ]);
 
       triggerCompletedPulse();
 
@@ -1070,10 +840,16 @@ export default function App() {
           taskToComplete.calendarDeadlineEventId
       );
 
+      const nextTasksList = tasks.map((t) =>
+        t.id === taskToComplete.id ? completedTaskSnapshot : t
+      );
+
       if (hadCalendarEvents) {
         try {
           const res = await runWithCalendarToken((token) =>
-            deleteTaskCalendarEvents(token, taskToComplete)
+            deleteTaskCalendarEvents(token, taskToComplete, {
+              emberDeadlinesCalendarId: userSettings.emberDeadlinesCalendarId,
+            })
           );
           if (!res.skipped) {
             await updateTaskDoc(user.uid, taskToComplete.id, {
@@ -1088,8 +864,21 @@ export default function App() {
           );
         }
       }
+
+      if (taskToComplete.parentId) {
+        await syncCalendarForTargets(user.uid, nextTasksList, [
+          taskToComplete.parentId,
+        ]);
+      }
     },
-    [runWithCalendarToken, swapSourceId, triggerCompletedPulse, user]
+    [
+      runWithCalendarToken,
+      syncCalendarForTargets,
+      tasks,
+      triggerCompletedPulse,
+      user,
+      userSettings.emberDeadlinesCalendarId,
+    ]
   );
 
   const handleToggleComplete = async (task) => {
@@ -1102,7 +891,11 @@ export default function App() {
         const otherOpenSubtasks = tasks.filter(
           (t) => t.parentId === task.parentId && t.id !== task.id && !t.completed
         );
-        if (parentTask && !parentTask.completed && otherOpenSubtasks.length === 0) {
+        if (
+          parentTask &&
+          !parentTask.completed &&
+          otherOpenSubtasks.length === 0
+        ) {
           promptParent = parentTask;
         }
       }
@@ -1145,37 +938,6 @@ export default function App() {
     }
 
     // Reopen completed task
-    const slotKey = getSlotKey(task.workDate, task.timeBlock);
-    if (slotKey) {
-      const reopenedCandidate = {
-        ...task,
-        completed: false,
-        completedAt: null,
-        completedAtMs: null,
-      };
-      const blockTasks = [
-        ...tasks.filter(
-          (t) =>
-            !t.completed &&
-            t.id !== task.id &&
-            getSlotKey(t.workDate, t.timeBlock) === slotKey
-        ),
-        reopenedCandidate,
-      ];
-      const scheduleCheck = computeBlockSchedule(blockTasks, task.timeBlock);
-      if (!scheduleCheck.fits) {
-        const autoFit = computeAutoFit(blockTasks, task.timeBlock);
-        setPendingBlockAction({
-          type: "reopen",
-          task,
-          slotKey,
-          overflowResults: [autoFit],
-          canAutoFit: autoFit.possible,
-        });
-        return;
-      }
-    }
-
     const nextTasksList = tasks.map((t) =>
       t.id === task.id
         ? { ...t, completed: false, completedAt: null, completedAtMs: null }
@@ -1190,12 +952,12 @@ export default function App() {
         completed: false,
         completedAt: null,
       });
-      await syncCalendarForTargets(
-        user.uid,
-        nextTasksList,
-        [task.id],
-        slotKey ? [slotKey] : []
-      );
+      setRecentCompletedTasks((prev) => prev.filter((t) => t.id !== task.id));
+      const targetIds = [task.id];
+      if (task.parentId) {
+        targetIds.push(task.parentId);
+      }
+      await syncCalendarForTargets(user.uid, nextTasksList, targetIds);
     } catch (err) {
       setTasksError(err?.message || "Could not reopen task.");
     } finally {
@@ -1263,24 +1025,34 @@ export default function App() {
       ].filter((t) => existingIds.has(t.id) || restoredIds.includes(t.id));
 
       const activeRestored = restoredWithoutEvents.filter((t) => !t.completed);
-      const affectedSlotKeys = Array.from(
-        new Set(
-          activeRestored
-            .map((t) => getSlotKey(t.workDate, t.timeBlock))
-            .filter(Boolean)
-        )
-      );
 
       setTasksBusy(restoredIds, true);
       setTasksError("");
 
       try {
         await batchRestoreTasks(user.uid, snapshots);
+        const completedRestored = restoredWithoutEvents.filter(
+          (t) => t.completed
+        );
+        if (completedRestored.length > 0) {
+          const restoredCompletedIds = new Set(
+            completedRestored.map((t) => t.id)
+          );
+          setRecentCompletedTasks((prev) => [
+            ...completedRestored,
+            ...prev.filter((t) => !restoredCompletedIds.has(t.id)),
+          ]);
+        }
+        const targetIds = new Set(activeRestored.map((t) => t.id));
+        for (const restored of activeRestored) {
+          if (restored.parentId) {
+            targetIds.add(restored.parentId);
+          }
+        }
         await syncCalendarForTargets(
           user.uid,
           mergedTasks,
-          activeRestored.map((t) => t.id),
-          affectedSlotKeys
+          Array.from(targetIds)
         );
       } catch (err) {
         setTasksError(err?.message || "Could not restore deleted task.");
@@ -1295,15 +1067,6 @@ export default function App() {
     if (idsToRestore.length === 0) return;
 
     const idSet = new Set(idsToRestore);
-    const affectedSlotKeys = Array.from(
-      new Set(
-        tasks
-          .filter((t) => idSet.has(t.id))
-          .map((t) => getSlotKey(t.workDate, t.timeBlock))
-          .filter(Boolean)
-      )
-    );
-
     const nextTasksList = tasks.map((t) =>
       idSet.has(t.id)
         ? {
@@ -1333,11 +1096,17 @@ export default function App() {
           },
         }))
       );
+      setRecentCompletedTasks((prev) => prev.filter((t) => !idSet.has(t.id)));
+      const targetIds = new Set(idsToRestore);
+      for (const t of tasks) {
+        if (idSet.has(t.id) && t.parentId) {
+          targetIds.add(t.parentId);
+        }
+      }
       await syncCalendarForTargets(
         user.uid,
         nextTasksList,
-        idsToRestore,
-        affectedSlotKeys
+        Array.from(targetIds)
       );
     } catch (err) {
       setTasksError(err?.message || "Could not undo task completion.");
@@ -1354,27 +1123,16 @@ export default function App() {
     const deleteIds = tasksToDelete.map((t) => t.id);
     const deleteIdSet = new Set(deleteIds);
 
-    const affectedSlotKeys = Array.from(
-      new Set(
-        tasksToDelete
-          .filter((t) => !t.completed)
-          .map((t) => getSlotKey(t.workDate, t.timeBlock))
-          .filter(Boolean)
-      )
-    );
-
-    const remainingTasks = tasks.filter((t) => !deleteIdSet.has(t.id));
-
     setTasksBusy(deleteIds, true);
     setIsSavingModal(true);
     setTasksError("");
 
     try {
       await batchDeleteTasks(user.uid, deleteIds);
+      setRecentCompletedTasks((prev) =>
+        prev.filter((t) => !deleteIdSet.has(t.id))
+      );
 
-      if (deleteIdSet.has(swapSourceId)) {
-        setSwapSourceId(null);
-      }
       if (taskModalState?.editingTask?.id === task.id) {
         setTaskModalState(null);
       }
@@ -1400,11 +1158,15 @@ export default function App() {
         )
       );
 
+      const remainingTasks = tasks.filter((t) => !deleteIdSet.has(t.id));
+
       if (hadAnyCalendarEvents) {
         try {
           await runWithCalendarToken(async (token) => {
             for (const deletedTask of tasksToDelete) {
-              await deleteTaskCalendarEvents(token, deletedTask);
+              await deleteTaskCalendarEvents(token, deletedTask, {
+                emberDeadlinesCalendarId: userSettings.emberDeadlinesCalendarId,
+              });
             }
           });
         } catch (err) {
@@ -1412,6 +1174,12 @@ export default function App() {
             err?.message || "Could not delete linked Google Calendar events."
           );
         }
+      }
+
+      if (task.parentId && !deleteIdSet.has(task.parentId)) {
+        await syncCalendarForTargets(user.uid, remainingTasks, [
+          task.parentId,
+        ]);
       }
     } catch (err) {
       setTasksError(err?.message || "Could not delete task.");
@@ -1427,18 +1195,15 @@ export default function App() {
 
     const handleGlobalKeyDown = (event) => {
       if (event.key === "Escape") {
-        if (pendingBlockAction && !isApplyingBlockAction) {
+        if (radarDrawerDate !== null) {
           event.preventDefault();
-          setPendingBlockAction(null);
+          setRadarDrawerDate(null);
         } else if (isSettingsOpen && !isSavingSettings) {
           event.preventDefault();
           setIsSettingsOpen(false);
         } else if (taskModalState && !isSavingModal) {
           event.preventDefault();
           setTaskModalState(null);
-        } else if (swapSourceId) {
-          event.preventDefault();
-          setSwapSourceId(null);
         }
         return;
       }
@@ -1469,7 +1234,7 @@ export default function App() {
         !event.shiftKey &&
         keyLower === "n"
       ) {
-        if (!taskModalState && !pendingBlockAction && !isSettingsOpen) {
+        if (!taskModalState && !isSettingsOpen && radarDrawerDate === null) {
           event.preventDefault();
           setTaskModalState({ editingTask: null, parentTask: null });
         }
@@ -1480,12 +1245,10 @@ export default function App() {
     return () => window.removeEventListener("keydown", handleGlobalKeyDown);
   }, [
     handleUndoToast,
-    isApplyingBlockAction,
     isSavingModal,
     isSavingSettings,
     isSettingsOpen,
-    pendingBlockAction,
-    swapSourceId,
+    radarDrawerDate,
     taskModalState,
     undoToast,
     user,
@@ -1509,6 +1272,8 @@ export default function App() {
     );
   }
 
+  const calendarNeedsReconnect = !isCheckingCalendar && !calendarConnected;
+
   return (
     <div className="min-h-dvh bg-[#07090e] text-slate-100">
       <Header
@@ -1522,81 +1287,170 @@ export default function App() {
         <Sidebar
           user={user}
           profile={profile}
-          categories={userSettings.categories}
-          activeView={activeView}
-          onSelectView={(nextView) => {
-            setActiveView(nextView);
-            if (nextView !== "active") {
-              setSwapSourceId(null);
-            }
-          }}
-          selectedCategory={selectedCategory}
-          onSelectCategory={setSelectedCategory}
-          activeTasks={activeTasks}
-          unscheduledCount={unscheduledTasks.length}
-          completedTodayCount={completedTodayTasks.length}
-          isCompletedPulsing={isCompletedPulsing}
+          radarData={radarData}
+          calendarConnected={calendarConnected}
+          isLoadingCalendar={isLoadingCalendarEvents}
+          activeMode={activeMode}
+          onSelectMode={setActiveMode}
+          openActionableCount={actionableActiveTasks.length}
           onOpenCreate={() =>
             setTaskModalState({ editingTask: null, parentTask: null })
           }
+          onOpenRadar={(date = "") => setRadarDrawerDate(date)}
+          onRefreshCalendar={refreshCalendarEvents}
           onOpenSettings={() => setIsSettingsOpen(true)}
           onLogout={handleLogout}
         />
 
-        <main className="min-w-0 flex-1 px-4 py-6 pb-24 sm:px-6 lg:px-10 lg:py-8">
-          <div className="mx-auto max-w-5xl">
-            <TaskList
-              allTasks={tasks}
-              activeTasks={activeTasks}
-              unscheduledTasks={unscheduledTasks}
-              completedTodayTasks={completedTodayTasks}
-              categories={userSettings.categories}
-              activeView={activeView}
-              onSelectView={(nextView) => {
-                setActiveView(nextView);
-                if (nextView !== "active") {
-                  setSwapSourceId(null);
+        <main className="min-w-0 flex-1 px-4 py-4 pb-28 sm:px-6 lg:px-10 lg:py-7 lg:pb-12">
+          <div className="mx-auto max-w-5xl space-y-5">
+            {/* Non-blocking Google Calendar connect banner */}
+            {calendarNeedsReconnect && (
+              <div
+                role="status"
+                className="rounded-lg border border-orange-500/35 bg-[#121622] p-3.5 shadow-lg shadow-black/40"
+              >
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="flex items-start gap-2.5">
+                    <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-orange-500/30 bg-orange-500/10">
+                      <Unplug className="h-3.5 w-3.5 text-orange-400" />
+                    </div>
+                    <div>
+                      <h2 className="text-xs font-semibold text-slate-100">
+                        Google Calendar not connected
+                      </h2>
+                      <p className="mt-0.5 text-[11px] leading-relaxed text-slate-400">
+                        Connect Google Calendar to calculate live focus slots and sync hard deadlines.
+                      </p>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleConnectCalendar}
+                    className="inline-flex min-h-[36px] shrink-0 cursor-pointer items-center justify-center rounded-md border border-orange-400/40 bg-orange-600 px-3 py-1.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-orange-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-orange-400"
+                  >
+                    Connect Google Calendar
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Non-auth Calendar notice */}
+            {calendarError && !calendarNeedsReconnect && (
+              <div
+                role="alert"
+                className="flex items-start justify-between gap-2.5 rounded-md border border-amber-500/35 bg-amber-950/25 px-3.5 py-2.5 text-xs text-amber-200"
+              >
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                  <span>{calendarError}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setCalendarError("")}
+                  aria-label="Dismiss error"
+                  className="cursor-pointer text-amber-300/80 hover:text-amber-100"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+
+            {/* Firestore error */}
+            {tasksError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2.5 rounded-md border border-red-500/30 bg-red-950/30 px-4 py-3 text-xs text-red-200"
+              >
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-400" />
+                <span>{tasksError}</span>
+              </div>
+            )}
+
+            {/* COCKPIT MODE (Noise-free Execution HUD) */}
+            {activeMode === "cockpit" && (
+              <>
+                <HorizonStrip
+                  radarData={radarData}
+                  maxFocusCapMinutes={userSettings.maxFocusCapMinutes}
+                  calendarConnected={calendarConnected}
+                  isLoadingCalendar={isLoadingCalendarEvents}
+                  onSelectDay={(dateStr) => setRadarDrawerDate(dateStr)}
+                  onOpenShiftCheck={() => setRadarDrawerDate("")}
+                  onRefreshCalendar={refreshCalendarEvents}
+                />
+
+                <QuestBoard
+                  quests={questBoardData.quests}
+                  totalCandidates={questBoardData.totalCandidates}
+                  nextFreeSlot={questBoardData.nextFreeSlot}
+                  energyFilter={energyFilter}
+                  onChangeEnergyFilter={setEnergyFilter}
+                  busyTaskIds={busyTaskIds}
+                  onToggleComplete={handleToggleComplete}
+                  onOpenEdit={(editingTask) =>
+                    setTaskModalState({
+                      editingTask,
+                      parentTask: editingTask.parentId
+                        ? tasks.find((t) => t.id === editingTask.parentId) ||
+                          null
+                        : null,
+                    })
+                  }
+                  onOpenCreate={() =>
+                    setTaskModalState({ editingTask: null, parentTask: null })
+                  }
+                />
+              </>
+            )}
+
+            {/* QUEST LOG MODE (Management & Full Task Hierarchy) */}
+            {activeMode === "questLog" && (
+              <TaskSections
+                allTasks={tasks}
+                activeTasks={activeTasks}
+                completedTodayTasks={completedTodayTasks}
+                actionableActiveTasks={actionableActiveTasks}
+                actionableCompletedTodayTasks={actionableCompletedTodayTasks}
+                subtaskMetrics={subtaskMetrics}
+                categories={userSettings.categories}
+                questLogTab={questLogTab}
+                onSelectQuestLogTab={setQuestLogTab}
+                selectedCategory={selectedCategory}
+                onSelectCategory={setSelectedCategory}
+                isLoading={isLoadingTasks}
+                busyTaskIds={busyTaskIds}
+                collapsedParentIds={collapsedParentIds}
+                onToggleSubtasksCollapse={handleToggleSubtasksCollapse}
+                isCompletedPulsing={isCompletedPulsing}
+                onOpenAddSubtask={(parentTask) =>
+                  setTaskModalState({ editingTask: null, parentTask })
                 }
-              }}
-              selectedCategory={selectedCategory}
-              onSelectCategory={setSelectedCategory}
-              scheduleMap={scheduleMap}
-              isLoading={isLoadingTasks}
-              busyTaskIds={busyTaskIds}
-              error={tasksError}
-              calendarNeedsReconnect={!isCheckingCalendar && !calendarConnected}
-              calendarError={calendarError}
-              onDismissCalendarError={() => setCalendarError("")}
-              onReconnectCalendar={handleConnectCalendar}
-              swapSourceId={swapSourceId}
-              onStartSwap={(id) => setSwapSourceId(id)}
-              onExecuteSwap={handleExecuteSwap}
-              onCancelSwap={() => setSwapSourceId(null)}
-              collapsedParentIds={collapsedParentIds}
-              onToggleSubtasksCollapse={handleToggleSubtasksCollapse}
-              highlightedTaskId={highlightedTaskId}
-              isCompletedPulsing={isCompletedPulsing}
-              onJumpToTask={handleJumpToTask}
-              onOpenCreate={() =>
-                setTaskModalState({ editingTask: null, parentTask: null })
-              }
-              onOpenAddSubtask={(parentTask) =>
-                setTaskModalState({ editingTask: null, parentTask })
-              }
-              onOpenEdit={(editingTask) =>
-                setTaskModalState({
-                  editingTask,
-                  parentTask: editingTask.parentId
-                    ? tasks.find((t) => t.id === editingTask.parentId) || null
-                    : null,
-                })
-              }
-              onToggleComplete={handleToggleComplete}
-              onDeleteTask={handleDeleteTask}
-            />
+                onOpenEdit={(editingTask) =>
+                  setTaskModalState({
+                    editingTask,
+                    parentTask: editingTask.parentId
+                      ? tasks.find((t) => t.id === editingTask.parentId) || null
+                      : null,
+                  })
+                }
+                onToggleComplete={handleToggleComplete}
+                onDeleteTask={handleDeleteTask}
+              />
+            )}
           </div>
         </main>
       </div>
+
+      <CommandDock
+        activeMode={activeMode}
+        onSelectMode={setActiveMode}
+        openActionableCount={actionableActiveTasks.length}
+        onOpenCreate={() =>
+          setTaskModalState({ editingTask: null, parentTask: null })
+        }
+      />
 
       {taskModalState && (
         <TaskModal
@@ -1606,7 +1460,17 @@ export default function App() {
           }
           editingTask={taskModalState.editingTask}
           parentTask={taskModalState.parentTask}
-          allTasks={tasks}
+          hasSubtasks={Boolean(
+            taskModalState.editingTask &&
+              !taskModalState.editingTask.parentId &&
+              (subtaskMetrics.get(taskModalState.editingTask.id)?.total ?? 0) > 0
+          )}
+          remainingSubtaskMinutes={
+            taskModalState.editingTask && !taskModalState.editingTask.parentId
+              ? (subtaskMetrics.get(taskModalState.editingTask.id)
+                  ?.remainingMinutes ?? null)
+              : null
+          }
           categories={userSettings.categories}
           isSaving={isSavingModal}
           onClose={() => {
@@ -1616,6 +1480,22 @@ export default function App() {
           }}
           onSave={handleSaveTaskFromModal}
           onDelete={handleDeleteTask}
+        />
+      )}
+
+      {radarDrawerDate !== null && (
+        <RadarDrawer
+          key={`radar-${radarDrawerDate}`}
+          radarData={radarData}
+          events={calendarEvents}
+          tasks={tasks}
+          settings={userSettings}
+          calendarConnected={calendarConnected}
+          isLoadingCalendar={isLoadingCalendarEvents}
+          initialDate={radarDrawerDate}
+          onRefreshCalendar={refreshCalendarEvents}
+          onConnectCalendar={handleConnectCalendar}
+          onClose={() => setRadarDrawerDate(null)}
         />
       )}
 
@@ -1634,17 +1514,6 @@ export default function App() {
             }
           }}
           isSaving={isSavingSettings}
-        />
-      )}
-
-      {pendingBlockAction && (
-        <BlockFullModal
-          overflowResults={pendingBlockAction.overflowResults}
-          canAutoFit={pendingBlockAction.canAutoFit}
-          mode={pendingBlockAction.type}
-          isBusy={isApplyingBlockAction}
-          onChooseOther={() => setPendingBlockAction(null)}
-          onConfirmAutoFit={handleConfirmAutoFit}
         />
       )}
 
