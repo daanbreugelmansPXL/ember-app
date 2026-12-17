@@ -84,13 +84,15 @@ Ontworpen om zonder scrollen op mobiel direct in beweging te komen.
    - Toont het huidige of eerstvolgende vrije blok uit Google Calendar (read-only, dynamische tijdzone) + compacte statusbadge (`Safe` / `Tight` / `Critical`).
    - Bevat een **1-tap tijd-override** (`15m | 30m | 1h | 2h`), zodat Ember ook werkt zonder gekoppelde agenda of wanneer je werkelijke vrije tijd afwijkt.
    - *(Oude `HorizonStrip` en `Shift Check`-simulator zijn definitief geschrapt.)*
-2. **`Draw Two` (Max 2 actiekaarten):**
+2. **`Draw Two` (Dynamische `1–2` *Session Cards*):**
    - Kiest **uitsluitend uit uitvoerbare `Tasks`** (losse taken of open stappen van een `Project`) die passen binnen de beschikbare tijd.
-   - **Bij een lang vrij blok (`≥ 60m`):**
-     - **Kaart 1 (`Deep Focus`):** Eén grotere taak (`M` of `L`) met de hoogste combinatie van vaste `priority`, dynamische `deadline`-urgentie, **zwaar project-restwerk** en **schaarste van lange vrije blokken**.
-     - **Kaart 2 (`Sprint Pack`):** Eén gebundelde kaart van 2–3 kleinere taken (`XS`/`S`) die samen het vrije blok vullen. Zodra je in een `Sprint Pack` taak 1 afrondt, schuift Ember **direct door naar taak 2** zodat je niet terugvalt in een nieuw keuzemoment (*TikTok-val*).
-   - **Bij een kort vrij blok (`< 60m`) of onvoldoende kleine taken:** 2 losse contrasterende taken (*Top Pick* vs. *Quick Win / Flexible*).
-   - **Anti-snooze `Reroll`:** Max **1 `Reroll`** per sessie/tijdblok, mét 1-tap mogelijkheid om terug te springen naar de oorspronkelijke 2 opties.
+   - **Dynamisch aantal & `Win-Win Choice` (Draw 1):** Is er maar 1 zinvolle taak/optie beschikbaar, dan toont Ember eerlijk **1 kaart** (nooit geforceerd opvullen). Zijn er meerdere opties, dan toont Ember standaard max **2 serieuze, gelijkwaardige paden** (nooit een makkelijke uitstel-vluchtroute op het hoofdscherm):
+     - **Kaart 1 (`Focus` / `Project Push #1`):** Kiest het hoogst scorende werk dat past — óf één grotere topprioriteit-taak (`M`/`L`), óf een **`Project Chain`** van opvolgende stappen uit **hetzelfde Project** (bv. `XS + S` of `XS + S + M` + evt. `XS`-opvulling) om *context-switching* te vermijden en echte projectvoortgang (*Progress Principle*) te boeken.
+     - **Kaart 2 (`Alternative Focus` / `Project Push #2`):** Biedt een **tweede volwaardig pad** — bv. een ander belangrijk Project (`Project Chain #2`) of een andere serieuze topprioriteit-taak uit een andere categorie, zodat je echte keuzevrijheid (*SDT*) houdt en altijd relevante progressie boekt.
+   - **Doorstroom in bundels:** Bij elke gekozen bundel (`Project Chain` of `Sprint Pack`) schuift Ember na afronden van taak 1 **direct door naar taak 2** zodat je niet terugvalt in een nieuw keuzemoment (*TikTok-val*).
+   - **Laatste stap van een Project in `Now`:** Rondt de gebruiker in `Now` de allerlaatste open stap van een Project af, dan biedt dat afrondmoment één optionele 1-tap **`Finish Project`**-knop (terwijl `Plan` altijd de blijvende `Finish Project`-knop houdt zodat niets ooit vastloopt).
+   - **Laat doorwerken (`No free slots left today`):** Wanneer er geen vrije agendablokken meer zijn, toont `Now` een behulpzame lege staat met directe 1-tap tijdkeuze (`15m | 30m | 1h | 2h`) gekoppeld aan de tijd-override.
+   - **Anti-snooze `Reroll`:** Max **1 `Reroll`** per sessie/tijdblok, mét 1-tap mogelijkheid (`Back to first draw`) om terug te springen naar de oorspronkelijke opties. Pas na een bewuste klik op `Reroll` schuift Ember alternatieven naar voren waaronder een lichtere **`Sprint Pack` (Quick Wins)** voor echte lage-energie momenten (*Fogg*).
 3. **`2-Minute Ignition` (zonder AI):**
    - Tikken op `Start` bij een kaart opent een rustige focus-status op die taak met een **2-minuten opstart-afteller**: *"Just 2 minutes — stop guilt-free after, or keep going."*
    - Na 2:00 loopt de teller geruisloos omhoog als actieve focustijd totdat je op `Done` (of `Stop`) drukt. Het resultaat (`usedIgnition`, `trackedMinutes`) wordt stil opgeslagen voor V2-eerlijkheid.
@@ -117,7 +119,7 @@ Doel: nieuwe taken of een heel project in **`<10` seconden** vastleggen.
   - **Priority (`Low | Normal | High`):** standaard `Normal`.
   - **Category:** 1-tap pill-rij (standaard laatst gekozen categorie).
   - **Deadline (optioneel):** snelle chips (`None | Today | Tomorrow | Pick date`).
-- **Platformgedrag:** Op mobiel maakt `Enter` een nieuwe regel en bewaart de prominente `Add`-knop; op desktop slaat `Ctrl+Enter` direct op.
+- **Platformgedrag:** Op mobiel maakt `Enter` een nieuwe regel en bewaart de prominente `Add`-knop; op desktop slaat `Ctrl+Enter` / `Cmd+Enter` **overal binnen het open `Quick-Drop`-venster** direct op (ook nadat focus het tekstveld heeft verlaten via Size/Priority/Category).
 
 ### Overlay 2: `Campfire Check-in` (Gezellige avond-overlay, 30–45 sec)
 Warme, rustige amber-gloed zonder oordeel of schuldgevoel (*self-compassion framing*).

@@ -1,16 +1,15 @@
 import { CheckCircle2, Trash2, Undo2, X } from "lucide-react";
 
-export function UndoToast({ toast, onUndo, onConfirmParent, onDismiss }) {
+export function UndoToast({ toast, onUndo, onDismiss }) {
   if (!toast) return null;
 
-  const isParentPrompt = toast.type === "parentPrompt";
   const isDelete = toast.type === "delete";
 
   return (
     <div
       role="status"
       aria-live="polite"
-      className="fixed inset-x-4 bottom-5 z-50 mx-auto flex max-w-lg flex-wrap items-center justify-between gap-2.5 rounded-lg border border-orange-500/40 bg-[#0d121d]/95 px-4 py-3 text-xs text-slate-100 shadow-2xl shadow-black/80 backdrop-blur-md"
+      className="fixed inset-x-4 bottom-20 z-50 mx-auto flex max-w-lg flex-wrap items-center justify-between gap-2.5 rounded-lg border border-orange-500/40 bg-[#0d121d]/95 px-4 py-3 text-xs text-slate-100 shadow-2xl shadow-black/80 backdrop-blur-md lg:bottom-5"
     >
       <div className="flex min-w-0 items-center gap-2.5">
         {isDelete ? (
@@ -22,16 +21,6 @@ export function UndoToast({ toast, onUndo, onConfirmParent, onDismiss }) {
       </div>
 
       <div className="flex items-center gap-2">
-        {isParentPrompt && (
-          <button
-            type="button"
-            onClick={onConfirmParent}
-            className="inline-flex min-h-[30px] cursor-pointer items-center gap-1.5 rounded border border-orange-400/50 bg-orange-600 px-2.5 py-1 text-[11px] font-semibold text-slate-950 transition-colors hover:bg-orange-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-orange-400"
-          >
-            <span>Complete Parent</span>
-          </button>
-        )}
-
         <button
           type="button"
           onClick={onUndo}

@@ -83,15 +83,29 @@ Elke fase bouwt voort op de vorige en wordt pas afgevinkt (`[x]`) nadat alle acc
 
 ---
 
-### Fase 1.6 — `Draw Two`, `Sprint Pack`, Anti-Snooze Reroll & `2-Minute Ignition`
-**Doel:** De beslissingsmotor bouwen die `what now?` oplost met max 2 keuzes, Project-gewicht, `Sprint Pack` doorstroom en een nuchtere 2-minuten opstarttimer.  
-**Belangrijkste bestanden:** `src/utils/drawEngine.js` (vervangt `questScorer.js`), `src/components/DrawTwoBoard.jsx` (nieuw), `src/components/IgnitionFocusView.jsx` (nieuw).
+### Fase 1.5B — Tijd-precisie & Project/Toast UX Fixes
+**Doel:** Kleine praktijk-fricties uit de test van Fase 1.4–1.5 oplossen voordat `Draw Two` (Fase 1.6) op de vrije-tijd berekening bouwt.  
+**Belangrijkste bestanden:** `src/utils/radarEngine.js`, `src/utils/timeContext.js`, `src/components/PlanView.jsx`, `src/components/UndoToast.jsx`, `src/App.jsx`.
 
-- [ ] `drawEngine.js` scoort uitsluitend uitvoerbare `Tasks` (geen `Quests`) op basis van: vaste `priority` + dynamische `deadline`-urgentie + schaarste van lange vrije blokken + **Project-gewicht** (totale resterende uren van het parent-Project t.o.v. resterende tijd voor de deadline).
-- [ ] Bij een vrij blok `≥ 60m`: **Kaart 1 (`Deep Focus`)** is 1 grote topprioriteit-taak; **Kaart 2 (`Sprint Pack`)** bundelt 2–3 kleinere taken (`XS`/`S`) die samen binnen het vrije blok passen (of valt terug op een contrasterende taak als er geen kleine taken zijn). Bij `< 60m`: max 2 contrasterende passende taken.
-- [ ] Na het afronden van taak 1 in een gekozen `Sprint Pack` schuift Ember automatisch en zonder tussenstap door naar taak 2 van het pack.
-- [ ] **`Reroll`** is gelimiteerd tot **max 1× per sessie/blok**, met een directe knop (`Back to first draw`) om naar de oorspronkelijke 2 kaarten terug te keren.
-- [ ] Tikken op `Start` opent **`2-Minute Ignition`**: een rustige focusweergave met een 2:00 opstart-afteller (*"Just 2 minutes — stop guilt-free after, or keep going"*) die na 2:00 geruisloos doortelt als focustijd en bij `Done` automatisch `usedIgnition` en `trackedMinutes` wegschrijft naar Firestore.
+- [x] `radarEngine.js` rondt de starttijd van *vandaag* niet langer naar boven af op hele kwartieren (`ceilToQuarterHour`), maar gebruikt de actuele minuut (`Math.floor(nowExactMinutes)`) en ververst automatisch elke minuut zodat `Free now` exact overeenkomt met de klok (bv. `21:03–22:00`, `57m`).
+- [x] In `PlanView.jsx` kan een `Project` altijd direct op de Project-kaart zelf worden afgevinkt (met een duidelijke 1-tap **`Finish Project`**-knop zodra alle stappen zijn afgerond, plus een eigen afvink-optie), zodat je nooit afhankelijk bent van een verdwijnende toast.
+- [x] Toasts zijn strikt voor feedback + `Undo` (nooit de enige manier om een actie uit te voeren): alle `Complete`- en `Delete`-acties op taken en projecten geven consistent een `Undo`-toast (~6s zichtbaar, zonder vertragende *hold-to-delete*; bestaande 2-tik bevestiging bij Delete blijft behouden).
+- [x] `npm run build` slaagt zonder fouten.
+
+*Gewijzigd:* `src/utils/radarEngine.js`, `src/components/PlanView.jsx`, `src/components/UndoToast.jsx`, `src/App.jsx`.  
+*Open aandachtspunt:* Vite-build geverifieerd via `node ./node_modules/vite/bin/vite.js build` (`npm.ps1` geblokkeerd in sandbox).
+
+---
+
+### Fase 1.6 — `Draw Two`, `Project Chain` / `Sprint Pack`, Anti-Snooze Reroll & `2-Minute Ignition`
+**Doel:** De beslissingsmotor bouwen die `what now?` oplost met dynamisch `1–2` *Session Cards*, Project-gewicht, vloeiende bundel-doorstroom en de 2-minuten opstarttimer (plus de `Quick-Drop` `Ctrl+Enter`-fix).  
+**Belangrijkste bestanden:** `src/utils/drawEngine.js` (vervangt `questScorer.js`), `src/components/DrawTwoBoard.jsx` (nieuw), `src/components/IgnitionFocusView.jsx` (nieuw), `src/components/QuickDropModal.jsx`, `src/App.jsx`.
+
+- [ ] `drawEngine.js` scoort uitsluitend uitvoerbare `Tasks` (geen `Quests`) op vaste `priority` + dynamische `deadline`-urgentie + schaarste van lange vrije blokken + **Project-gewicht** (totaal resterend projectwerk t.o.v. deadline).
+- [ ] **Dynamische `1–2` *Session Cards* (`Win-Win Choice`):** toont 1 kaart als er maar 1 zinvolle optie is en max **2 gelijkwaardige, serieuze paden** op Draw 1 (**Kaart 1**: top-prioriteit taak of `Project Chain #1` binnen hetzelfde Project; **Kaart 2**: tweede volwaardig pad zoals `Project Chain #2` of andere serieuze taak — geen standaard "luie" vluchtroute).
+- [ ] Bij elke gekozen bundel (`Project Chain` of `Sprint Pack`) schuift Ember na afronden van taak 1 automatisch door naar taak 2; bij het afronden van de **allerlaatste stap van een Project** in `Now` verschijnt een directe optionele 1-tap **`Finish Project`**-actie (naast de blijvende knop in `Plan`).
+- [ ] **`Reroll`** is gelimiteerd tot max **1× per sessie/blok** met `Back to first draw` en mag pas bij deze bewuste reroll een lichtere **`Sprint Pack` (Quick Wins)** naar voren schuiven voor lage-energie momenten; bij `No free slots left today` toont `Now` een directe 1-tap tijdkeuze (`15m | 30m | 1h | 2h`).
+- [ ] **`2-Minute Ignition`** (2:00 opstart-afteller → geruisloos doorlopende focustijd, slaat `usedIgnition` en `trackedMinutes` op bij `Done`) én **`QuickDropModal.jsx` fix:** `Ctrl+Enter` / `Cmd+Enter` werkt overal binnen het open modal-venster (ook nadat je op Size/Category/Priority hebt geklikt).
 
 ---
 

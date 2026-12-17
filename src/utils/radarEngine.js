@@ -41,11 +41,6 @@ export function parseTimeToMinutes(timeStr) {
   return hours * 60 + minutes;
 }
 
-export function ceilToQuarterHour(exactMinutes) {
-  if (!Number.isFinite(exactMinutes)) return 0;
-  return Math.ceil(exactMinutes / 15) * 15;
-}
-
 export function getZonedDateParts(date = new Date(), timeZone) {
   const tz = resolveTimeZone(timeZone);
   const parts = getZonedFormatter(tz).formatToParts(date);
@@ -329,11 +324,15 @@ export function computeDailyAvailability({
 
   const dailyResults = [];
 
+  const currentMinuteOfDay = Number.isFinite(nowExactMinutes)
+    ? Math.max(0, Math.min(1440, Math.floor(nowExactMinutes)))
+    : activeStartMin;
+
   for (let i = 0; i < days; i++) {
     const dateStr = addDaysToDateString(todayStr, i);
     const windowStartMin =
       i === 0
-        ? Math.max(activeStartMin, ceilToQuarterHour(nowExactMinutes))
+        ? Math.max(activeStartMin, currentMinuteOfDay)
         : activeStartMin;
     const windowEndMin = activeEndMin;
 

@@ -187,8 +187,9 @@ export default function App() {
         tasks,
         settings: userSettings,
         timeZone: userSettings.timeZone,
+        now: new Date(clockTick),
       }),
-    [calendarEvents, tasks, userSettings]
+    [calendarEvents, clockTick, tasks, userSettings]
   );
 
   const isCampfireEvening = useMemo(
@@ -249,10 +250,33 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const timer = setInterval(() => {
+    let alignTimeoutId = null;
+    let minuteIntervalId = null;
+
+    const tickNow = () => {
       setClockTick(Date.now());
-    }, 60000);
-    return () => clearInterval(timer);
+    };
+
+    const msIntoCurrentMinute = Date.now() % 60000;
+    const msUntilNextMinute = Math.max(50, 60000 - msIntoCurrentMinute);
+
+    alignTimeoutId = setTimeout(() => {
+      tickNow();
+      minuteIntervalId = setInterval(tickNow, 60000);
+    }, msUntilNextMinute);
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        tickNow();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
+    return () => {
+      if (alignTimeoutId) clearTimeout(alignTimeoutId);
+      if (minuteIntervalId) clearInterval(minuteIntervalId);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
   }, []);
 
   useEffect(() => {
@@ -1040,7 +1064,103 @@ export default function App() {
     if (!user) return;
 
     if (!task.completed) {
-      let promptParent = null;
+      const childSubtasks = !task.parentId
+        ? tasks.filter((t) => t.parentId === task.id)
+        : [];
+
+      if (!task.parentId && childSubtasks.length > 0) {
+        const openChildren = childSubtasks.filter((t) => !t.completed);
+        const toComplete = [task, ...openChildren];
+        const toCompleteIds = toComplete.map((t) => t.id);
+
+        setTasksBusy(toCompleteIds, true);
+        setTasksError("");
+
+        try {
+          if (openChildren.length > 0) {
+            await batchUpdateTasks(
+              user.uid,
+              toCompleteIds.map((id) => ({
+                id,
+                updates: {
+                  completed: true,
+                  completedAt: serverTimestamp(),
+                },
+              }))
+            );
+          } else {
+            await updateTaskDoc(user.uid, task.id, {
+              completed: true,
+              completedAt: serverTimestamp(),
+            });
+          }
+
+          const nowMs = Date.now();
+          const completedSnapshots = toComplete.map((item) => ({
+            ...item,
+            completed: true,
+            completedAtMs: nowMs,
+            calendarWorkEventId: null,
+            calendarDeadlineEventId: null,
+          }));
+          const completedIdSet = new Set(toCompleteIds);
+          setRecentCompletedTasks((prev) => [
+            ...completedSnapshots,
+            ...prev.filter((t) => !completedIdSet.has(t.id)),
+          ]);
+
+          const tasksWithCalendar = toComplete.filter((item) =>
+            Boolean(item.calendarWorkEventId || item.calendarDeadlineEventId)
+          );
+          if (tasksWithCalendar.length > 0) {
+            try {
+              const res = await runWithCalendarToken(async (token) => {
+                for (const item of tasksWithCalendar) {
+                  await deleteTaskCalendarEvents(token, item, {
+                    emberDeadlinesCalendarId:
+                      userSettings.emberDeadlinesCalendarId,
+                  });
+                }
+              });
+              if (!res.skipped) {
+                await batchUpdateTasks(
+                  user.uid,
+                  tasksWithCalendar.map((item) => ({
+                    id: item.id,
+                    updates: {
+                      calendarWorkEventId: null,
+                      calendarDeadlineEventId: null,
+                    },
+                  }))
+                );
+              }
+            } catch (err) {
+              setCalendarError(
+                err?.message ||
+                  "Could not remove Google Calendar event for completed project."
+              );
+            }
+          }
+
+          clearUndoTimer();
+          setUndoToast({
+            type: "complete",
+            message: "Project completed",
+            taskIds: toCompleteIds,
+          });
+          undoTimerRef.current = setTimeout(() => {
+            setUndoToast(null);
+            undoTimerRef.current = null;
+          }, 6000);
+        } catch (err) {
+          setTasksError(err?.message || "Could not complete project.");
+        } finally {
+          setTasksBusy(toCompleteIds, false);
+        }
+        return;
+      }
+
+      let isLastOpenStep = false;
       if (task.parentId) {
         const parentTask = tasks.find((t) => t.id === task.parentId);
         const otherOpenSubtasks = tasks.filter(
@@ -1051,7 +1171,7 @@ export default function App() {
           !parentTask.completed &&
           otherOpenSubtasks.length === 0
         ) {
-          promptParent = parentTask;
+          isLastOpenStep = true;
         }
       }
 
@@ -1062,28 +1182,17 @@ export default function App() {
         await completeSingleTaskAndClearCalendar(task);
 
         clearUndoTimer();
-        if (promptParent) {
-          setUndoToast({
-            type: "parentPrompt",
-            message: "All subtasks done. Complete parent task?",
-            parentId: promptParent.id,
-            taskIds: [task.id],
-          });
-          undoTimerRef.current = setTimeout(() => {
-            setUndoToast(null);
-            undoTimerRef.current = null;
-          }, 8000);
-        } else {
-          setUndoToast({
-            type: "complete",
-            message: "Task completed",
-            taskIds: [task.id],
-          });
-          undoTimerRef.current = setTimeout(() => {
-            setUndoToast(null);
-            undoTimerRef.current = null;
-          }, 6000);
-        }
+        setUndoToast({
+          type: "complete",
+          message: isLastOpenStep
+            ? "Step completed · Project ready to finish"
+            : "Task completed",
+          taskIds: [task.id],
+        });
+        undoTimerRef.current = setTimeout(() => {
+          setUndoToast(null);
+          undoTimerRef.current = null;
+        }, 6000);
       } catch (err) {
         setTasksError(err?.message || "Could not complete task.");
       } finally {
@@ -1119,43 +1228,6 @@ export default function App() {
       setTasksBusy([task.id], false);
     }
   };
-
-  const handleConfirmCompleteParent = useCallback(async () => {
-    if (!user || !undoToast || undoToast.type !== "parentPrompt") return;
-    const parentTask = tasks.find((t) => t.id === undoToast.parentId);
-    clearUndoTimer();
-    setUndoToast(null);
-
-    if (!parentTask || parentTask.completed) return;
-
-    setTasksBusy([parentTask.id], true);
-    setTasksError("");
-
-    try {
-      await completeSingleTaskAndClearCalendar(parentTask);
-
-      setUndoToast({
-        type: "complete",
-        message: "Parent task completed",
-        taskIds: [parentTask.id],
-      });
-      undoTimerRef.current = setTimeout(() => {
-        setUndoToast(null);
-        undoTimerRef.current = null;
-      }, 6000);
-    } catch (err) {
-      setTasksError(err?.message || "Could not complete parent task.");
-    } finally {
-      setTasksBusy([parentTask.id], false);
-    }
-  }, [
-    clearUndoTimer,
-    completeSingleTaskAndClearCalendar,
-    setTasksBusy,
-    tasks,
-    undoToast,
-    user,
-  ]);
 
   const handleUndoToast = useCallback(async () => {
     if (!user || !undoToast) return;
@@ -1698,7 +1770,6 @@ export default function App() {
       <UndoToast
         toast={undoToast}
         onUndo={handleUndoToast}
-        onConfirmParent={handleConfirmCompleteParent}
         onDismiss={() => {
           clearUndoTimer();
           setUndoToast(null);

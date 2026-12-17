@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import {
+  Check,
   ChevronDown,
   ChevronRight,
   FolderKanban,
@@ -378,6 +379,7 @@ export function PlanView({
                     : 0;
                 const isBusy = busyTaskIds?.has(project.id);
                 const isHigh = normalizePriority(project.priority) === "high";
+                const allStepsDone = metrics.total > 0 && metrics.open === 0;
 
                 return (
                   <div
@@ -403,6 +405,15 @@ export function PlanView({
                             <ChevronDown className="h-4 w-4" />
                           )}
                         </button>
+
+                        <input
+                          type="checkbox"
+                          checked={Boolean(project.completed)}
+                          disabled={isBusy}
+                          onChange={() => onToggleComplete(project)}
+                          aria-label={`Complete project ${project.title}`}
+                          className="ember-checkbox mt-0.5"
+                        />
 
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-1.5">
@@ -438,7 +449,11 @@ export function PlanView({
                           {/* Slim progress bar */}
                           <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-800/90">
                             <div
-                              className="h-full rounded-full bg-gradient-to-r from-orange-500 to-amber-400 transition-all"
+                              className={`h-full rounded-full transition-all ${
+                                allStepsDone
+                                  ? "bg-gradient-to-r from-emerald-500 to-teal-400"
+                                  : "bg-gradient-to-r from-orange-500 to-amber-400"
+                              }`}
                               style={{ width: `${progressPct}%` }}
                             />
                           </div>
@@ -494,6 +509,23 @@ export function PlanView({
                         </button>
                       </div>
                     </div>
+
+                    {allStepsDone && (
+                      <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-md border border-emerald-500/35 bg-emerald-950/25 px-3 py-2">
+                        <span className="text-xs font-medium text-emerald-200">
+                          All steps completed
+                        </span>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => onToggleComplete(project)}
+                          className="inline-flex min-h-[30px] cursor-pointer items-center gap-1.5 rounded border border-emerald-400/50 bg-emerald-500 px-3 text-xs font-semibold text-slate-950 transition-colors hover:bg-emerald-400 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400 disabled:opacity-50"
+                        >
+                          <Check className="h-3.5 w-3.5" />
+                          <span>Finish Project</span>
+                        </button>
+                      </div>
+                    )}
 
                     {addingStepParentId === project.id && (
                       <InlineStepForm
