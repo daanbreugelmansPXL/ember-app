@@ -1,7 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { onAuthStateChanged } from "firebase/auth";
 import { doc, onSnapshot } from "firebase/firestore";
-import { AlertTriangle, Loader2, Unplug, X } from "lucide-react";
+import {
+  AlertTriangle,
+  LayoutList,
+  Loader2,
+  Plus,
+  Sparkles,
+  X,
+  Zap,
+} from "lucide-react";
 import {
   auth,
   db,
@@ -21,10 +29,8 @@ import {
   saveUserSettings,
 } from "./services/userSettings";
 import {
-  batchDeleteTasks,
   batchRestoreTasks,
   batchUpdateTasks,
-  createTaskDoc,
   fetchRecentCompletedTasks,
   serverTimestamp,
   subscribeToActiveTasks,
@@ -40,22 +46,22 @@ import {
   syncTaskCalendarEvents,
 } from "./services/googleCalendar";
 import { computeRadar } from "./utils/radarEngine";
-import { selectTopQuests } from "./utils/questScorer";
 import {
   buildSubtaskMetrics,
+  compareTasksForDisplay,
+  formatDurationLabel,
   getParentIdsWithSubtasks,
+  getTaskDuration,
   isActionableTask,
-  isTimestampToday,
 } from "./utils/schedule";
+import { isCampfireEveningHour } from "./utils/timeContext";
 import { LoginScreen } from "./components/LoginScreen";
-import { Header } from "./components/Header";
-import { Sidebar } from "./components/Sidebar";
-import { HorizonStrip } from "./components/HorizonStrip";
-import { QuestBoard } from "./components/QuestBoard";
-import { TaskSections } from "./components/TaskSections";
-import { CommandDock } from "./components/CommandDock";
-import { TaskModal } from "./components/TaskModal";
-import { RadarDrawer } from "./components/RadarDrawer";
+import {
+  DesktopSidebar,
+  MobileDock,
+  MobileHeader,
+} from "./components/Navigation";
+import { TimeContextBar } from "./components/TimeContextBar";
 import { SettingsModal } from "./components/SettingsModal";
 import { StatusToast } from "./components/StatusToast";
 import { UndoToast } from "./components/UndoToast";
@@ -82,14 +88,11 @@ export default function App() {
   const [tasksError, setTasksError] = useState("");
   const [busyTaskIds, setBusyTaskIds] = useState(() => new Set());
 
-  const [activeMode, setActiveMode] = useState("cockpit");
-  const [questLogTab, setQuestLogTab] = useState("active");
-  const [selectedCategory, setSelectedCategory] = useState("ALL");
-  const [energyFilter, setEnergyFilter] = useState("all");
-  const [collapsedParentIds, setCollapsedParentIds] = useState(() => new Set());
-
-  const [isCompletedPulsing, setIsCompletedPulsing] = useState(false);
-  const pulseTimerRef = useRef(null);
+  const [activeView, setActiveView] = useState("now");
+  const [timeOverrideMinutes, setTimeOverrideMinutes] = useState(null);
+  const [isQuickDropOpen, setIsQuickDropOpen] = useState(false);
+  const [isCampfireOpen, setIsCampfireOpen] = useState(false);
+  const [clockTick, setClockTick] = useState(() => Date.now());
 
   const [calendarConnected, setCalendarConnected] = useState(false);
   const [isCheckingCalendar, setIsCheckingCalendar] = useState(false);
@@ -101,16 +104,11 @@ export default function App() {
   const callbackHandledRef = useRef(false);
   const persistedSettingsKeyRef = useRef(null);
 
-  const [radarDrawerDate, setRadarDrawerDate] = useState(null);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isSavingSettings, setIsSavingSettings] = useState(false);
 
   const [loginError, setLoginError] = useState("");
   const [isLoggingIn, setIsLoggingIn] = useState(false);
-
-  const [taskModalState, setTaskModalState] = useState(null);
-  const [isSavingModal, setIsSavingModal] = useState(false);
-  const savingRef = useRef(false);
 
   const [undoToast, setUndoToast] = useState(null);
   const undoTimerRef = useRef(null);
@@ -132,8 +130,6 @@ export default function App() {
     [tasks]
   );
 
-  const subtaskMetrics = useMemo(() => buildSubtaskMetrics(tasks), [tasks]);
-
   const activeTasks = useMemo(
     () => tasks.filter((t) => !t.completed),
     [tasks]
@@ -141,7 +137,9 @@ export default function App() {
 
   const actionableActiveTasks = useMemo(
     () =>
-      activeTasks.filter((t) => isActionableTask(t, parentIdsWithSubtasks)),
+      activeTasks
+        .filter((t) => isActionableTask(t, parentIdsWithSubtasks))
+        .sort(compareTasksForDisplay),
     [activeTasks, parentIdsWithSubtasks]
   );
 
@@ -150,22 +148,6 @@ export default function App() {
       () => normalizeUserSettings(profile?.settings),
       [profile?.settings]
     );
-
-  const completedTodayTasks = useMemo(
-    () =>
-      tasks.filter(
-        (t) => t.completed && isTimestampToday(t.completedAtMs, userSettings.timeZone)
-      ),
-    [tasks, userSettings.timeZone]
-  );
-
-  const actionableCompletedTodayTasks = useMemo(
-    () =>
-      completedTodayTasks.filter((t) =>
-        isActionableTask(t, parentIdsWithSubtasks)
-      ),
-    [completedTodayTasks, parentIdsWithSubtasks]
-  );
 
   const radarData = useMemo(
     () =>
@@ -178,16 +160,44 @@ export default function App() {
     [calendarEvents, tasks, userSettings]
   );
 
-  const questBoardData = useMemo(
+  const isCampfireEvening = useMemo(
     () =>
-      selectTopQuests({
-        tasks,
-        radarData,
-        selectedCategory: "ALL",
-        energyFilter,
-      }),
-    [energyFilter, radarData, tasks]
+      isCampfireEveningHour(
+        userSettings.campfireHour,
+        userSettings.timeZone,
+        new Date(clockTick)
+      ),
+    [clockTick, userSettings.campfireHour, userSettings.timeZone]
   );
+
+  const effectiveAvailableMinutes = useMemo(() => {
+    if (
+      typeof timeOverrideMinutes === "number" &&
+      Number.isFinite(timeOverrideMinutes) &&
+      timeOverrideMinutes > 0
+    ) {
+      return timeOverrideMinutes;
+    }
+    if (calendarConnected && radarData.nextFreeSlot) {
+      return radarData.nextFreeSlot.durationMinutes;
+    }
+    if (calendarConnected && !radarData.nextFreeSlot) {
+      return 0;
+    }
+    return null;
+  }, [calendarConnected, radarData.nextFreeSlot, timeOverrideMinutes]);
+
+  const fittingNowTasks = useMemo(() => {
+    if (effectiveAvailableMinutes === null) {
+      return actionableActiveTasks;
+    }
+    if (effectiveAvailableMinutes <= 0) {
+      return [];
+    }
+    return actionableActiveTasks.filter(
+      (task) => getTaskDuration(task) <= effectiveAvailableMinutes
+    );
+  }, [actionableActiveTasks, effectiveAvailableMinutes]);
 
   const setTasksBusy = useCallback((ids, busy) => {
     setBusyTaskIds((prev) => {
@@ -207,24 +217,16 @@ export default function App() {
     }
   }, []);
 
-  const triggerCompletedPulse = useCallback(() => {
-    if (pulseTimerRef.current) {
-      clearTimeout(pulseTimerRef.current);
-    }
-    setIsCompletedPulsing(false);
-    requestAnimationFrame(() => {
-      setIsCompletedPulsing(true);
-      pulseTimerRef.current = setTimeout(() => {
-        setIsCompletedPulsing(false);
-        pulseTimerRef.current = null;
-      }, 950);
-    });
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setClockTick(Date.now());
+    }, 60000);
+    return () => clearInterval(timer);
   }, []);
 
   useEffect(() => {
     return () => {
       clearUndoTimer();
-      if (pulseTimerRef.current) clearTimeout(pulseTimerRef.current);
     };
   }, [clearUndoTimer]);
 
@@ -333,8 +335,8 @@ export default function App() {
         setIsLoadingTasks(false);
         setCalendarError("");
         setTasksError("");
-        setTaskModalState(null);
-        setRadarDrawerDate(null);
+        setIsQuickDropOpen(false);
+        setIsCampfireOpen(false);
         setIsSettingsOpen(false);
         setAuthReady(true);
         return;
@@ -685,10 +687,6 @@ export default function App() {
               : t
           )
         );
-
-        if (selectedCategory !== "ALL" && renameMap.has(selectedCategory)) {
-          setSelectedCategory(renameMap.get(selectedCategory));
-        }
       }
 
       if (
@@ -712,14 +710,6 @@ export default function App() {
             err?.message || "Could not clear synced Ember Deadlines events."
           );
         }
-      }
-
-      if (
-        selectedCategory !== "ALL" &&
-        !saved.categories.includes(selectedCategory) &&
-        !categoryRenames[selectedCategory]
-      ) {
-        setSelectedCategory("ALL");
       }
 
       setIsSettingsOpen(false);
@@ -749,67 +739,9 @@ export default function App() {
     setRecentCompletedLoaded(false);
     setCalendarError("");
     setTasksError("");
-    setTaskModalState(null);
-    setRadarDrawerDate(null);
+    setIsQuickDropOpen(false);
+    setIsCampfireOpen(false);
     setIsSettingsOpen(false);
-  };
-
-  const handleToggleSubtasksCollapse = useCallback((parentId) => {
-    setCollapsedParentIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(parentId)) {
-        next.delete(parentId);
-      } else {
-        next.add(parentId);
-      }
-      return next;
-    });
-  }, []);
-
-  const handleSaveTaskFromModal = async (formData) => {
-    if (!user || savingRef.current) return;
-    const editingTask = taskModalState?.editingTask || null;
-
-    savingRef.current = true;
-    setIsSavingModal(true);
-    setTasksError("");
-
-    try {
-      let savedTask;
-      if (editingTask) {
-        const updates = {
-          title: formData.title,
-          notes: formData.notes,
-          category: formData.category,
-          size: formData.size,
-          priority: formData.priority,
-          deadline: formData.deadline,
-        };
-        await updateTaskDoc(user.uid, editingTask.id, updates);
-        savedTask = { ...editingTask, ...updates };
-      } else {
-        savedTask = await createTaskDoc(user.uid, formData);
-      }
-
-      setTaskModalState(null);
-      setIsSavingModal(false);
-      savingRef.current = false;
-
-      const nextTasksList = editingTask
-        ? tasks.map((t) => (t.id === savedTask.id ? savedTask : t))
-        : [...tasks, savedTask];
-
-      const targetIds = [savedTask.id];
-      if (savedTask.parentId) {
-        targetIds.push(savedTask.parentId);
-      }
-
-      await syncCalendarForTargets(user.uid, nextTasksList, targetIds);
-    } catch (err) {
-      setTasksError(err?.message || "Could not save task.");
-      setIsSavingModal(false);
-      savingRef.current = false;
-    }
   };
 
   const completeSingleTaskAndClearCalendar = useCallback(
@@ -832,8 +764,6 @@ export default function App() {
         completedTaskSnapshot,
         ...prev.filter((t) => t.id !== taskToComplete.id),
       ]);
-
-      triggerCompletedPulse();
 
       const hadCalendarEvents = Boolean(
         taskToComplete.calendarWorkEventId ||
@@ -875,7 +805,6 @@ export default function App() {
       runWithCalendarToken,
       syncCalendarForTargets,
       tasks,
-      triggerCompletedPulse,
       user,
       userSettings.emberDeadlinesCalendarId,
     ]
@@ -1115,95 +1044,21 @@ export default function App() {
     }
   }, [clearUndoTimer, setTasksBusy, syncCalendarForTargets, tasks, undoToast, user]);
 
-  const handleDeleteTask = async (task) => {
-    if (!user || !task) return;
-
-    const childSubtasks = tasks.filter((t) => t.parentId === task.id);
-    const tasksToDelete = [task, ...childSubtasks];
-    const deleteIds = tasksToDelete.map((t) => t.id);
-    const deleteIdSet = new Set(deleteIds);
-
-    setTasksBusy(deleteIds, true);
-    setIsSavingModal(true);
-    setTasksError("");
-
-    try {
-      await batchDeleteTasks(user.uid, deleteIds);
-      setRecentCompletedTasks((prev) =>
-        prev.filter((t) => !deleteIdSet.has(t.id))
-      );
-
-      if (taskModalState?.editingTask?.id === task.id) {
-        setTaskModalState(null);
-      }
-
-      clearUndoTimer();
-      setUndoToast({
-        type: "delete",
-        message:
-          tasksToDelete.length > 1
-            ? "Task & subtasks deleted"
-            : "Task deleted",
-        snapshotTasks: tasksToDelete,
-      });
-      undoTimerRef.current = setTimeout(() => {
-        setUndoToast(null);
-        undoTimerRef.current = null;
-      }, 6000);
-
-      const hadAnyCalendarEvents = tasksToDelete.some((deletedTask) =>
-        Boolean(
-          deletedTask.calendarWorkEventId ||
-            deletedTask.calendarDeadlineEventId
-        )
-      );
-
-      const remainingTasks = tasks.filter((t) => !deleteIdSet.has(t.id));
-
-      if (hadAnyCalendarEvents) {
-        try {
-          await runWithCalendarToken(async (token) => {
-            for (const deletedTask of tasksToDelete) {
-              await deleteTaskCalendarEvents(token, deletedTask, {
-                emberDeadlinesCalendarId: userSettings.emberDeadlinesCalendarId,
-              });
-            }
-          });
-        } catch (err) {
-          setCalendarError(
-            err?.message || "Could not delete linked Google Calendar events."
-          );
-        }
-      }
-
-      if (task.parentId && !deleteIdSet.has(task.parentId)) {
-        await syncCalendarForTargets(user.uid, remainingTasks, [
-          task.parentId,
-        ]);
-      }
-    } catch (err) {
-      setTasksError(err?.message || "Could not delete task.");
-    } finally {
-      setTasksBusy(deleteIds, false);
-      setIsSavingModal(false);
-    }
-  };
-
   // Global keyboard shortcuts (PC): Ctrl/Cmd+Z, N, Escape
   useEffect(() => {
     if (!user) return;
 
     const handleGlobalKeyDown = (event) => {
       if (event.key === "Escape") {
-        if (radarDrawerDate !== null) {
+        if (isQuickDropOpen) {
           event.preventDefault();
-          setRadarDrawerDate(null);
+          setIsQuickDropOpen(false);
+        } else if (isCampfireOpen) {
+          event.preventDefault();
+          setIsCampfireOpen(false);
         } else if (isSettingsOpen && !isSavingSettings) {
           event.preventDefault();
           setIsSettingsOpen(false);
-        } else if (taskModalState && !isSavingModal) {
-          event.preventDefault();
-          setTaskModalState(null);
         }
         return;
       }
@@ -1234,9 +1089,9 @@ export default function App() {
         !event.shiftKey &&
         keyLower === "n"
       ) {
-        if (!taskModalState && !isSettingsOpen && radarDrawerDate === null) {
+        if (!isQuickDropOpen && !isCampfireOpen && !isSettingsOpen) {
           event.preventDefault();
-          setTaskModalState({ editingTask: null, parentTask: null });
+          setIsQuickDropOpen(true);
         }
       }
     };
@@ -1245,11 +1100,10 @@ export default function App() {
     return () => window.removeEventListener("keydown", handleGlobalKeyDown);
   }, [
     handleUndoToast,
-    isSavingModal,
+    isCampfireOpen,
+    isQuickDropOpen,
     isSavingSettings,
     isSettingsOpen,
-    radarDrawerDate,
-    taskModalState,
     undoToast,
     user,
   ]);
@@ -1276,7 +1130,7 @@ export default function App() {
 
   return (
     <div className="min-h-dvh bg-[#07090e] text-slate-100">
-      <Header
+      <MobileHeader
         user={user}
         profile={profile}
         onOpenSettings={() => setIsSettingsOpen(true)}
@@ -1284,59 +1138,22 @@ export default function App() {
       />
 
       <div className="lg:flex lg:min-h-dvh">
-        <Sidebar
+        <DesktopSidebar
           user={user}
           profile={profile}
-          radarData={radarData}
-          calendarConnected={calendarConnected}
-          isLoadingCalendar={isLoadingCalendarEvents}
-          activeMode={activeMode}
-          onSelectMode={setActiveMode}
+          activeView={activeView}
+          onSelectView={setActiveView}
           openActionableCount={actionableActiveTasks.length}
-          onOpenCreate={() =>
-            setTaskModalState({ editingTask: null, parentTask: null })
-          }
-          onOpenRadar={(date = "") => setRadarDrawerDate(date)}
-          onRefreshCalendar={refreshCalendarEvents}
+          isCampfireEvening={isCampfireEvening}
+          onOpenQuickDrop={() => setIsQuickDropOpen(true)}
+          onOpenCampfire={() => setIsCampfireOpen(true)}
           onOpenSettings={() => setIsSettingsOpen(true)}
           onLogout={handleLogout}
         />
 
-        <main className="min-w-0 flex-1 px-4 py-4 pb-28 sm:px-6 lg:px-10 lg:py-7 lg:pb-12">
-          <div className="mx-auto max-w-5xl space-y-5">
-            {/* Non-blocking Google Calendar connect banner */}
-            {calendarNeedsReconnect && (
-              <div
-                role="status"
-                className="rounded-lg border border-orange-500/35 bg-[#121622] p-3.5 shadow-lg shadow-black/40"
-              >
-                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                  <div className="flex items-start gap-2.5">
-                    <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-orange-500/30 bg-orange-500/10">
-                      <Unplug className="h-3.5 w-3.5 text-orange-400" />
-                    </div>
-                    <div>
-                      <h2 className="text-xs font-semibold text-slate-100">
-                        Google Calendar not connected
-                      </h2>
-                      <p className="mt-0.5 text-[11px] leading-relaxed text-slate-400">
-                        Connect Google Calendar to calculate live focus slots and sync hard deadlines.
-                      </p>
-                    </div>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={handleConnectCalendar}
-                    className="inline-flex min-h-[36px] shrink-0 cursor-pointer items-center justify-center rounded-md border border-orange-400/40 bg-orange-600 px-3 py-1.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-orange-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-orange-400"
-                  >
-                    Connect Google Calendar
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* Non-auth Calendar notice */}
+        <main className="min-w-0 flex-1 overflow-x-clip px-4 py-4 pb-28 sm:px-6 lg:px-10 lg:py-7 lg:pb-12">
+          <div className="mx-auto max-w-3xl space-y-5">
+            {/* Subtle inline Calendar / Firestore alerts */}
             {calendarError && !calendarNeedsReconnect && (
               <div
                 role="alert"
@@ -1357,7 +1174,6 @@ export default function App() {
               </div>
             )}
 
-            {/* Firestore error */}
             {tasksError && (
               <div
                 role="alert"
@@ -1368,135 +1184,310 @@ export default function App() {
               </div>
             )}
 
-            {/* COCKPIT MODE (Noise-free Execution HUD) */}
-            {activeMode === "cockpit" && (
-              <>
-                <HorizonStrip
-                  radarData={radarData}
-                  maxFocusCapMinutes={userSettings.maxFocusCapMinutes}
+            {/* VIEW 1: NOW (Frictionless Execution Surface) */}
+            {activeView === "now" && (
+              <div className="space-y-4">
+                <TimeContextBar
                   calendarConnected={calendarConnected}
                   isLoadingCalendar={isLoadingCalendarEvents}
-                  onSelectDay={(dateStr) => setRadarDrawerDate(dateStr)}
-                  onOpenShiftCheck={() => setRadarDrawerDate("")}
+                  nextFreeSlot={radarData.nextFreeSlot}
+                  horizonStatus={radarData.horizonStatus}
+                  timeOverrideMinutes={timeOverrideMinutes}
+                  onSelectOverride={setTimeOverrideMinutes}
                   onRefreshCalendar={refreshCalendarEvents}
+                  onConnectCalendar={handleConnectCalendar}
                 />
 
-                <QuestBoard
-                  quests={questBoardData.quests}
-                  totalCandidates={questBoardData.totalCandidates}
-                  nextFreeSlot={questBoardData.nextFreeSlot}
-                  energyFilter={energyFilter}
-                  onChangeEnergyFilter={setEnergyFilter}
-                  busyTaskIds={busyTaskIds}
-                  onToggleComplete={handleToggleComplete}
-                  onOpenEdit={(editingTask) =>
-                    setTaskModalState({
-                      editingTask,
-                      parentTask: editingTask.parentId
-                        ? tasks.find((t) => t.id === editingTask.parentId) ||
-                          null
-                        : null,
-                    })
-                  }
-                  onOpenCreate={() =>
-                    setTaskModalState({ editingTask: null, parentTask: null })
-                  }
-                />
-              </>
+                {/* Calm Now Workspace Card */}
+                <section
+                  aria-label="Now focus options"
+                  className="rounded-lg border border-slate-800/90 bg-[#0b1019]/90 p-4 sm:p-5"
+                >
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2">
+                      <Zap className="h-4 w-4 text-orange-400" />
+                      <h1 className="text-sm font-semibold text-slate-100">
+                        Now
+                      </h1>
+                    </div>
+                    <span className="text-xs tabular-nums text-slate-400">
+                      {effectiveAvailableMinutes === null
+                        ? `${actionableActiveTasks.length} open`
+                        : `${fittingNowTasks.length} fitting · ${formatDurationLabel(effectiveAvailableMinutes)}`}
+                    </span>
+                  </div>
+
+                  {isLoadingTasks ? (
+                    <div className="flex items-center justify-center py-10 text-slate-400">
+                      <Loader2 className="h-5 w-5 animate-spin text-orange-400" />
+                    </div>
+                  ) : fittingNowTasks.length === 0 ? (
+                    <div className="mt-4 rounded-md border border-dashed border-slate-800 bg-[#080b12] px-4 py-6 text-center">
+                      <p className="text-xs font-medium text-slate-300">
+                        {actionableActiveTasks.length === 0
+                          ? "No open tasks yet."
+                          : "No open tasks fit this time block."}
+                      </p>
+                      <p className="mt-1 text-[11px] text-slate-500">
+                        {actionableActiveTasks.length === 0
+                          ? "Capture one in seconds with Quick-Drop."
+                          : "Pick a larger time override above or review your list in Plan."}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setIsQuickDropOpen(true)}
+                        className="mt-3 inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-md border border-orange-400/40 bg-orange-600 px-3 py-1.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-orange-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-orange-400"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        <span>Quick-Drop</span>
+                      </button>
+                    </div>
+                  ) : (
+                    <ul className="mt-3 space-y-2">
+                      {fittingNowTasks.slice(0, 2).map((task) => {
+                        const isBusy = busyTaskIds.has(task.id);
+                        return (
+                          <li
+                            key={task.id}
+                            className="flex items-center justify-between gap-3 rounded-md border border-slate-800/90 bg-[#090d15] px-3.5 py-2.5"
+                          >
+                            <div className="flex min-w-0 items-center gap-3">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(task.completed)}
+                                disabled={isBusy}
+                                onChange={() => handleToggleComplete(task)}
+                                aria-label={`Complete ${task.title}`}
+                                className="ember-checkbox"
+                              />
+                              <span className="truncate text-sm font-medium text-slate-100">
+                                {task.title}
+                              </span>
+                            </div>
+                            <span className="shrink-0 rounded border border-slate-700/80 bg-[#101622] px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-slate-300">
+                              {formatDurationLabel(getTaskDuration(task))}
+                            </span>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+
+                  <p className="mt-3 text-[11px] text-slate-500">
+                    Draw Two, Sprint Packs &amp; 2-Minute Ignition arrive in Phase 1.6.
+                  </p>
+                </section>
+
+                {/* Warm Campfire Trigger */}
+                <button
+                  type="button"
+                  onClick={() => setIsCampfireOpen(true)}
+                  className={`flex w-full cursor-pointer items-center justify-between gap-3 rounded-lg border px-4 py-3 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400 ${
+                    isCampfireEvening
+                      ? "border-amber-500/45 bg-amber-950/25 text-amber-100 shadow-[0_0_24px_rgba(245,158,11,0.12)] hover:bg-amber-950/35"
+                      : "border-slate-800/90 bg-[#0b1019]/80 text-slate-300 hover:border-amber-500/35 hover:text-amber-100"
+                  }`}
+                >
+                  <div className="flex min-w-0 items-center gap-3">
+                    <div
+                      className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-md border ${
+                        isCampfireEvening
+                          ? "border-amber-400/50 bg-amber-500/15 text-amber-300"
+                          : "border-slate-700/80 bg-[#101622] text-amber-400/80"
+                      }`}
+                    >
+                      <Sparkles className="h-4 w-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <span className="block text-xs font-semibold">
+                        Campfire Check-in
+                      </span>
+                      <span className="block truncate text-[11px] text-slate-400">
+                        {isCampfireEvening
+                          ? "Evening window is open — wind down in 30–45s"
+                          : "Open anytime to wrap up the day"}
+                      </span>
+                    </div>
+                  </div>
+
+                  <span className="shrink-0 text-xs font-medium text-amber-300/90">
+                    Open
+                  </span>
+                </button>
+              </div>
             )}
 
-            {/* QUEST LOG MODE (Management & Full Task Hierarchy) */}
-            {activeMode === "questLog" && (
-              <TaskSections
-                allTasks={tasks}
-                activeTasks={activeTasks}
-                completedTodayTasks={completedTodayTasks}
-                actionableActiveTasks={actionableActiveTasks}
-                actionableCompletedTodayTasks={actionableCompletedTodayTasks}
-                subtaskMetrics={subtaskMetrics}
-                categories={userSettings.categories}
-                questLogTab={questLogTab}
-                onSelectQuestLogTab={setQuestLogTab}
-                selectedCategory={selectedCategory}
-                onSelectCategory={setSelectedCategory}
-                isLoading={isLoadingTasks}
-                busyTaskIds={busyTaskIds}
-                collapsedParentIds={collapsedParentIds}
-                onToggleSubtasksCollapse={handleToggleSubtasksCollapse}
-                isCompletedPulsing={isCompletedPulsing}
-                onOpenAddSubtask={(parentTask) =>
-                  setTaskModalState({ editingTask: null, parentTask })
-                }
-                onOpenEdit={(editingTask) =>
-                  setTaskModalState({
-                    editingTask,
-                    parentTask: editingTask.parentId
-                      ? tasks.find((t) => t.id === editingTask.parentId) || null
-                      : null,
-                  })
-                }
-                onToggleComplete={handleToggleComplete}
-                onDeleteTask={handleDeleteTask}
-              />
+            {/* VIEW 2: PLAN (Overview & Management Shell) */}
+            {activeView === "plan" && (
+              <div className="space-y-4">
+                <header className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800/90 bg-[#0b1019]/95 px-4 py-3">
+                  <div className="flex items-center gap-2.5">
+                    <LayoutList className="h-4 w-4 text-orange-400" />
+                    <h1 className="text-sm font-semibold text-slate-100">
+                      Plan
+                    </h1>
+                    <span className="rounded border border-slate-700/80 bg-[#101622] px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-slate-300">
+                      {actionableActiveTasks.length} open
+                    </span>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setIsQuickDropOpen(true)}
+                    className="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-md border border-orange-400/40 bg-orange-600 px-3 py-1.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-orange-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-orange-400"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>Quick-Drop</span>
+                  </button>
+                </header>
+
+                <section
+                  aria-label="Open tasks"
+                  className="rounded-lg border border-slate-800/90 bg-[#0b1019]/90 p-4"
+                >
+                  {isLoadingTasks ? (
+                    <div className="flex items-center justify-center py-10 text-slate-400">
+                      <Loader2 className="h-5 w-5 animate-spin text-orange-400" />
+                    </div>
+                  ) : actionableActiveTasks.length === 0 ? (
+                    <p className="py-6 text-center text-xs text-slate-400">
+                      No open tasks. Use Quick-Drop (+) to add tasks or projects.
+                    </p>
+                  ) : (
+                    <ul className="space-y-2">
+                      {actionableActiveTasks.map((task) => {
+                        const isBusy = busyTaskIds.has(task.id);
+                        return (
+                          <li
+                            key={task.id}
+                            className="flex items-center justify-between gap-3 rounded-md border border-slate-800/90 bg-[#090d15] px-3.5 py-2.5"
+                          >
+                            <div className="flex min-w-0 items-center gap-3">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(task.completed)}
+                                disabled={isBusy}
+                                onChange={() => handleToggleComplete(task)}
+                                aria-label={`Complete ${task.title}`}
+                                className="ember-checkbox"
+                              />
+                              <span className="truncate text-sm text-slate-100">
+                                {task.title}
+                              </span>
+                            </div>
+
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              {task.category && (
+                                <span className="hidden rounded border border-slate-800 bg-[#101622] px-1.5 py-0.5 text-[10px] text-slate-400 sm:inline">
+                                  {task.category}
+                                </span>
+                              )}
+                              <span className="rounded border border-slate-700/80 bg-[#101622] px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-slate-300">
+                                {formatDurationLabel(getTaskDuration(task))}
+                              </span>
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+
+                  <p className="mt-3 text-[11px] text-slate-500">
+                    Full Project grouping, Quests &amp; Weekly Prune arrive in Phases 1.5 &amp; 1.7.
+                  </p>
+                </section>
+              </div>
             )}
           </div>
         </main>
       </div>
 
-      <CommandDock
-        activeMode={activeMode}
-        onSelectMode={setActiveMode}
+      <MobileDock
+        activeView={activeView}
+        onSelectView={setActiveView}
         openActionableCount={actionableActiveTasks.length}
-        onOpenCreate={() =>
-          setTaskModalState({ editingTask: null, parentTask: null })
-        }
+        isCampfireEvening={isCampfireEvening}
+        onOpenQuickDrop={() => setIsQuickDropOpen(true)}
+        onOpenCampfire={() => setIsCampfireOpen(true)}
       />
 
-      {taskModalState && (
-        <TaskModal
-          key={
-            taskModalState.editingTask?.id ||
-            `new-${taskModalState.parentTask?.id || "root"}`
-          }
-          editingTask={taskModalState.editingTask}
-          parentTask={taskModalState.parentTask}
-          hasSubtasks={Boolean(
-            taskModalState.editingTask &&
-              !taskModalState.editingTask.parentId &&
-              (subtaskMetrics.get(taskModalState.editingTask.id)?.total ?? 0) > 0
-          )}
-          remainingSubtaskMinutes={
-            taskModalState.editingTask && !taskModalState.editingTask.parentId
-              ? (subtaskMetrics.get(taskModalState.editingTask.id)
-                  ?.remainingMinutes ?? null)
-              : null
-          }
-          categories={userSettings.categories}
-          isSaving={isSavingModal}
-          onClose={() => {
-            if (!isSavingModal) {
-              setTaskModalState(null);
+      {isQuickDropOpen && (
+        <div
+          className="fixed inset-0 z-40 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) {
+              setIsQuickDropOpen(false);
             }
           }}
-          onSave={handleSaveTaskFromModal}
-          onDelete={handleDeleteTask}
-        />
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="quick-drop-shell-title"
+            className="w-full max-w-md rounded-lg border border-orange-500/30 bg-[#0c1018] p-5 shadow-2xl shadow-black/80"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <h2
+                id="quick-drop-shell-title"
+                className="text-sm font-semibold text-slate-100"
+              >
+                Quick-Drop
+              </h2>
+              <button
+                type="button"
+                onClick={() => setIsQuickDropOpen(false)}
+                aria-label="Close Quick-Drop"
+                className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-md border border-slate-800 bg-[#101622] text-slate-400 hover:border-slate-600 hover:text-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="mt-2 text-xs leading-relaxed text-slate-400">
+              Fast single-line task &amp; multi-line project capture lands in Phase 1.5.
+            </p>
+          </div>
+        </div>
       )}
 
-      {radarDrawerDate !== null && (
-        <RadarDrawer
-          key={`radar-${radarDrawerDate}`}
-          radarData={radarData}
-          events={calendarEvents}
-          tasks={tasks}
-          settings={userSettings}
-          calendarConnected={calendarConnected}
-          isLoadingCalendar={isLoadingCalendarEvents}
-          initialDate={radarDrawerDate}
-          onRefreshCalendar={refreshCalendarEvents}
-          onConnectCalendar={handleConnectCalendar}
-          onClose={() => setRadarDrawerDate(null)}
-        />
+      {isCampfireOpen && (
+        <div
+          className="fixed inset-0 z-40 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) {
+              setIsCampfireOpen(false);
+            }
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="campfire-shell-title"
+            className="w-full max-w-md rounded-lg border border-amber-500/35 bg-[#0c1018] p-5 shadow-2xl shadow-black/80"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <Sparkles className="h-4 w-4 text-amber-400" />
+                <h2
+                  id="campfire-shell-title"
+                  className="text-sm font-semibold text-amber-100"
+                >
+                  Campfire Check-in
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsCampfireOpen(false)}
+                aria-label="Close Campfire Check-in"
+                className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-md border border-slate-800 bg-[#101622] text-slate-400 hover:border-slate-600 hover:text-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="mt-2 text-xs leading-relaxed text-slate-400">
+              The 3-step evening check-in &amp; Campfire Insights arrive in Phase 1.8.
+            </p>
+          </div>
+        </div>
       )}
 
       {isSettingsOpen && (

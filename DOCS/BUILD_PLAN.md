@@ -58,10 +58,13 @@ Elke fase bouwt voort op de vorige en wordt pas afgevinkt (`[x]`) nadat alle acc
 **Doel:** De oude planningszware UI (`HorizonStrip`, `RadarDrawer`, `TaskModal`, `QuestBoard`, `TaskSections`) slopen en vervangen door een rustige shell met 2 hoofdweergaven (`Now` & `Plan`) + 2 directe actieknoppen (`Quick-Drop` & `Campfire`).  
 **Belangrijkste bestanden:** `src/App.jsx`, `src/components/Navigation.jsx` (vervangt `Sidebar.jsx` & `CommandDock.jsx`), verwijdering van `HorizonStrip.jsx`, `RadarDrawer.jsx`, `TaskModal.jsx`, `QuestBoard.jsx`.
 
-- [ ] `HorizonStrip.jsx` en `RadarDrawer.jsx` (*Shift Check*) zijn volledig uit de codebase verwijderd.
-- [ ] Navigatie kent exact 2 hoofdweergaven (`Now` en `Plan`) plus directe toegang tot `Quick-Drop` (`+` / sneltoets `N`), `Campfire` en `Settings` — zowel op mobiel (bottom dock) als desktop (compacte sidebar).
-- [ ] Bovenaan `Now` staat één strakke **Tijd- & Contextbalk** met het huidige vrije blok uit Google Calendar (of "Manual mode" als niet gekoppeld), de statuspil (`Safe`/`Tight`/`Critical`) en een 1-tap tijd-override (`15m | 30m | 1h | 2h`).
-- [ ] Layout past op mobiel zonder horizontale scroll of drukke dashboardkaarten.
+- [x] `HorizonStrip.jsx` en `RadarDrawer.jsx` (*Shift Check*) zijn volledig uit de codebase verwijderd.
+- [x] Navigatie kent exact 2 hoofdweergaven (`Now` en `Plan`) plus directe toegang tot `Quick-Drop` (`+` / sneltoets `N`), `Campfire` en `Settings` — zowel op mobiel (bottom dock) als desktop (compacte sidebar).
+- [x] Bovenaan `Now` staat één strakke **Tijd- & Contextbalk** met het huidige vrije blok uit Google Calendar (of "Manual mode" als niet gekoppeld), de statuspil (`Safe`/`Tight`/`Critical`) en een 1-tap tijd-override (`15m | 30m | 1h | 2h`).
+- [x] Layout past op mobiel zonder horizontale scroll of drukke dashboardkaarten.
+
+*Gewijzigd/nieuw/verwijderd:* `src/components/Navigation.jsx`, `src/components/TimeContextBar.jsx`, `src/utils/timeContext.js`, `src/App.jsx`, `src/index.css`; verwijderd: `HorizonStrip.jsx`, `RadarDrawer.jsx`, `TaskModal.jsx`, `QuestBoard.jsx`, `TaskSections.jsx`, `Sidebar.jsx`, `CommandDock.jsx`, `Header.jsx`.  
+*Open aandachtspunt:* `Quick-Drop`, `Plan`-beheer, `Draw Two` en `Campfire` draaien nu als lichte shell/placeholders en worden ingevuld in Fase 1.5–1.8.
 
 ---
 
