@@ -132,6 +132,85 @@ export async function createTaskDoc(uid, data) {
   };
 }
 
+export async function createProjectWithSubtasks(
+  uid,
+  projectData,
+  steps = []
+) {
+  const colRef = getTasksCollection(uid);
+  const parentRef = doc(colRef);
+  const nowMs = Date.now();
+  const cleanCategory =
+    typeof projectData.category === "string"
+      ? projectData.category.trim().slice(0, 60)
+      : "";
+  const cleanPriority = normalizePriority(projectData.priority);
+
+  const parentPayload = {
+    title: projectData.title.trim().slice(0, 300),
+    notes:
+      typeof projectData.notes === "string" ? projectData.notes.trim() : "",
+    category: cleanCategory,
+    size: projectData.size || "M",
+    priority: cleanPriority,
+    deadline: projectData.deadline || null,
+    parentId: null,
+    completed: false,
+    completedAt: null,
+    usedIgnition: false,
+    trackedMinutes: 0,
+    calendarDeadlineEventId: null,
+    createdAt: serverTimestamp(),
+  };
+
+  const batch = writeBatch(db);
+  batch.set(parentRef, parentPayload);
+
+  const subtaskDocs = [];
+  for (const step of steps) {
+    const stepRef = doc(colRef);
+    const stepPayload = {
+      title: step.title.trim().slice(0, 300),
+      notes: "",
+      category: cleanCategory,
+      size: step.size || parentPayload.size,
+      priority: cleanPriority,
+      deadline: null,
+      parentId: parentRef.id,
+      completed: false,
+      completedAt: null,
+      usedIgnition: false,
+      trackedMinutes: 0,
+      calendarDeadlineEventId: null,
+      createdAt: serverTimestamp(),
+    };
+    batch.set(stepRef, stepPayload);
+    subtaskDocs.push({
+      ...stepPayload,
+      id: stepRef.id,
+      calendarWorkEventId: null,
+      completedAtMs: null,
+      createdAtMs: nowMs,
+    });
+  }
+
+  await batch.commit();
+
+  const parentTask = {
+    ...parentPayload,
+    id: parentRef.id,
+    calendarWorkEventId: null,
+    completedAtMs: null,
+    createdAtMs: nowMs,
+  };
+
+  return {
+    parentTask,
+    subtaskDocs,
+    allCreated: [parentTask, ...subtaskDocs],
+  };
+}
+
 export async function updateTaskDoc(uid, taskId, updates) {
   const taskRef = doc(db, "users", uid, "tasks", taskId);
   await updateDoc(taskRef, updates);

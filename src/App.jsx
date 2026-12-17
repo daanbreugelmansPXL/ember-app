@@ -3,7 +3,6 @@ import { onAuthStateChanged } from "firebase/auth";
 import { doc, onSnapshot } from "firebase/firestore";
 import {
   AlertTriangle,
-  LayoutList,
   Loader2,
   Plus,
   Sparkles,
@@ -29,8 +28,11 @@ import {
   saveUserSettings,
 } from "./services/userSettings";
 import {
+  batchDeleteTasks,
   batchRestoreTasks,
   batchUpdateTasks,
+  createProjectWithSubtasks,
+  createTaskDoc,
   fetchRecentCompletedTasks,
   serverTimestamp,
   subscribeToActiveTasks,
@@ -55,6 +57,10 @@ import {
   isActionableTask,
 } from "./utils/schedule";
 import { isCampfireEveningHour } from "./utils/timeContext";
+import {
+  loadLastSelectedCategory,
+  saveLastSelectedCategory,
+} from "./utils/quickDrop";
 import { LoginScreen } from "./components/LoginScreen";
 import {
   DesktopSidebar,
@@ -62,6 +68,9 @@ import {
   MobileHeader,
 } from "./components/Navigation";
 import { TimeContextBar } from "./components/TimeContextBar";
+import { QuickDropModal } from "./components/QuickDropModal";
+import { PlanView } from "./components/PlanView";
+import { TaskEditModal } from "./components/TaskEditModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { StatusToast } from "./components/StatusToast";
 import { UndoToast } from "./components/UndoToast";
@@ -107,6 +116,11 @@ export default function App() {
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isSavingSettings, setIsSavingSettings] = useState(false);
 
+  const [editingTaskState, setEditingTaskState] = useState(null);
+  const [isSavingTask, setIsSavingTask] = useState(false);
+  const [lastSelectedCategory, setLastSelectedCategory] = useState("");
+  const savingTaskRef = useRef(false);
+
   const [loginError, setLoginError] = useState("");
   const [isLoggingIn, setIsLoggingIn] = useState(false);
 
@@ -130,8 +144,15 @@ export default function App() {
     [tasks]
   );
 
+  const subtaskMetrics = useMemo(() => buildSubtaskMetrics(tasks), [tasks]);
+
   const activeTasks = useMemo(
     () => tasks.filter((t) => !t.completed),
+    [tasks]
+  );
+
+  const completedTasks = useMemo(
+    () => tasks.filter((t) => t.completed),
     [tasks]
   );
 
@@ -148,6 +169,16 @@ export default function App() {
       () => normalizeUserSettings(profile?.settings),
       [profile?.settings]
     );
+
+  const defaultQuickDropCategory = useMemo(() => {
+    if (
+      lastSelectedCategory &&
+      userSettings.categories.includes(lastSelectedCategory)
+    ) {
+      return lastSelectedCategory;
+    }
+    return loadLastSelectedCategory(user?.uid, userSettings.categories);
+  }, [lastSelectedCategory, user?.uid, userSettings.categories]);
 
   const radarData = useMemo(
     () =>
@@ -337,6 +368,8 @@ export default function App() {
         setTasksError("");
         setIsQuickDropOpen(false);
         setIsCampfireOpen(false);
+        setEditingTaskState(null);
+        setLastSelectedCategory("");
         setIsSettingsOpen(false);
         setAuthReady(true);
         return;
@@ -741,7 +774,200 @@ export default function App() {
     setTasksError("");
     setIsQuickDropOpen(false);
     setIsCampfireOpen(false);
+    setEditingTaskState(null);
+    setLastSelectedCategory("");
     setIsSettingsOpen(false);
+  };
+
+  const handleCreateFromQuickDrop = async (submission) => {
+    if (!user || savingTaskRef.current) return;
+    savingTaskRef.current = true;
+    setIsSavingTask(true);
+    setTasksError("");
+
+    try {
+      let nextTasksList = tasks;
+      let syncIds = [];
+
+      if (submission.isProject) {
+        const { parentTask, allCreated } = await createProjectWithSubtasks(
+          user.uid,
+          {
+            title: submission.title,
+            category: submission.category,
+            size: submission.parentSize,
+            priority: submission.priority,
+            deadline: submission.deadline,
+          },
+          submission.steps
+        );
+        nextTasksList = [...tasks, ...allCreated];
+        syncIds = [parentTask.id];
+      } else {
+        const created = await createTaskDoc(user.uid, {
+          title: submission.title,
+          category: submission.category,
+          size: submission.size,
+          priority: submission.priority,
+          deadline: submission.deadline,
+          parentId: null,
+        });
+        nextTasksList = [...tasks, created];
+        syncIds = [created.id];
+      }
+
+      if (submission.category) {
+        saveLastSelectedCategory(user.uid, submission.category);
+        setLastSelectedCategory(submission.category);
+      }
+
+      setIsQuickDropOpen(false);
+      setIsSavingTask(false);
+      savingTaskRef.current = false;
+
+      setStatusToast({
+        type: "success",
+        message: submission.isProject ? "Project added." : "Task added.",
+      });
+
+      await syncCalendarForTargets(user.uid, nextTasksList, syncIds);
+    } catch (err) {
+      setTasksError(err?.message || "Could not create task.");
+      setIsSavingTask(false);
+      savingTaskRef.current = false;
+    }
+  };
+
+  const handleAddSubtaskInline = async (parentTask, { title, size }) => {
+    if (!user || !parentTask) return;
+    setTasksBusy([parentTask.id], true);
+    setTasksError("");
+
+    try {
+      const created = await createTaskDoc(user.uid, {
+        title,
+        size,
+        category: parentTask.category,
+        priority: parentTask.priority,
+        deadline: null,
+        parentId: parentTask.id,
+      });
+      const nextTasksList = [...tasks, created];
+      await syncCalendarForTargets(user.uid, nextTasksList, [parentTask.id]);
+    } catch (err) {
+      setTasksError(err?.message || "Could not add step.");
+    } finally {
+      setTasksBusy([parentTask.id], false);
+    }
+  };
+
+  const handleSaveEditedTask = async (task, updates) => {
+    if (!user || !task || savingTaskRef.current) return;
+    savingTaskRef.current = true;
+    setIsSavingTask(true);
+    setTasksError("");
+
+    try {
+      await updateTaskDoc(user.uid, task.id, updates);
+
+      const updatedTask = { ...task, ...updates };
+      if (task.completed) {
+        setRecentCompletedTasks((prev) =>
+          prev.map((t) => (t.id === task.id ? updatedTask : t))
+        );
+      }
+
+      setEditingTaskState(null);
+      setIsSavingTask(false);
+      savingTaskRef.current = false;
+
+      const nextTasksList = tasks.map((t) =>
+        t.id === task.id ? updatedTask : t
+      );
+      const targetIds = [task.id];
+      if (task.parentId) {
+        targetIds.push(task.parentId);
+      }
+      await syncCalendarForTargets(user.uid, nextTasksList, targetIds);
+    } catch (err) {
+      setTasksError(err?.message || "Could not update task.");
+      setIsSavingTask(false);
+      savingTaskRef.current = false;
+    }
+  };
+
+  const handleDeleteTask = async (task) => {
+    if (!user || !task) return;
+
+    const childSubtasks = tasks.filter((t) => t.parentId === task.id);
+    const tasksToDelete = [task, ...childSubtasks];
+    const deleteIds = tasksToDelete.map((t) => t.id);
+    const deleteIdSet = new Set(deleteIds);
+
+    setTasksBusy(deleteIds, true);
+    setIsSavingTask(true);
+    setTasksError("");
+
+    try {
+      await batchDeleteTasks(user.uid, deleteIds);
+      setRecentCompletedTasks((prev) =>
+        prev.filter((t) => !deleteIdSet.has(t.id))
+      );
+
+      if (editingTaskState?.task?.id === task.id) {
+        setEditingTaskState(null);
+      }
+
+      clearUndoTimer();
+      setUndoToast({
+        type: "delete",
+        message:
+          tasksToDelete.length > 1
+            ? "Project & steps deleted"
+            : "Task deleted",
+        snapshotTasks: tasksToDelete,
+      });
+      undoTimerRef.current = setTimeout(() => {
+        setUndoToast(null);
+        undoTimerRef.current = null;
+      }, 6000);
+
+      const hadAnyCalendarEvents = tasksToDelete.some((deletedTask) =>
+        Boolean(
+          deletedTask.calendarWorkEventId ||
+            deletedTask.calendarDeadlineEventId
+        )
+      );
+
+      const remainingTasks = tasks.filter((t) => !deleteIdSet.has(t.id));
+
+      if (hadAnyCalendarEvents) {
+        try {
+          await runWithCalendarToken(async (token) => {
+            for (const deletedTask of tasksToDelete) {
+              await deleteTaskCalendarEvents(token, deletedTask, {
+                emberDeadlinesCalendarId: userSettings.emberDeadlinesCalendarId,
+              });
+            }
+          });
+        } catch (err) {
+          setCalendarError(
+            err?.message || "Could not delete linked Google Calendar events."
+          );
+        }
+      }
+
+      if (task.parentId && !deleteIdSet.has(task.parentId)) {
+        await syncCalendarForTargets(user.uid, remainingTasks, [
+          task.parentId,
+        ]);
+      }
+    } catch (err) {
+      setTasksError(err?.message || "Could not delete task.");
+    } finally {
+      setTasksBusy(deleteIds, false);
+      setIsSavingTask(false);
+    }
   };
 
   const completeSingleTaskAndClearCalendar = useCallback(
@@ -1050,9 +1276,12 @@ export default function App() {
 
     const handleGlobalKeyDown = (event) => {
       if (event.key === "Escape") {
-        if (isQuickDropOpen) {
+        if (isQuickDropOpen && !isSavingTask) {
           event.preventDefault();
           setIsQuickDropOpen(false);
+        } else if (editingTaskState && !isSavingTask) {
+          event.preventDefault();
+          setEditingTaskState(null);
         } else if (isCampfireOpen) {
           event.preventDefault();
           setIsCampfireOpen(false);
@@ -1089,7 +1318,12 @@ export default function App() {
         !event.shiftKey &&
         keyLower === "n"
       ) {
-        if (!isQuickDropOpen && !isCampfireOpen && !isSettingsOpen) {
+        if (
+          !isQuickDropOpen &&
+          !editingTaskState &&
+          !isCampfireOpen &&
+          !isSettingsOpen
+        ) {
           event.preventDefault();
           setIsQuickDropOpen(true);
         }
@@ -1099,10 +1333,12 @@ export default function App() {
     window.addEventListener("keydown", handleGlobalKeyDown);
     return () => window.removeEventListener("keydown", handleGlobalKeyDown);
   }, [
+    editingTaskState,
     handleUndoToast,
     isCampfireOpen,
     isQuickDropOpen,
     isSavingSettings,
+    isSavingTask,
     isSettingsOpen,
     undoToast,
     user,
@@ -1317,86 +1553,32 @@ export default function App() {
               </div>
             )}
 
-            {/* VIEW 2: PLAN (Overview & Management Shell) */}
+            {/* VIEW 2: PLAN (Projects & Tasks Management) */}
             {activeView === "plan" && (
-              <div className="space-y-4">
-                <header className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800/90 bg-[#0b1019]/95 px-4 py-3">
-                  <div className="flex items-center gap-2.5">
-                    <LayoutList className="h-4 w-4 text-orange-400" />
-                    <h1 className="text-sm font-semibold text-slate-100">
-                      Plan
-                    </h1>
-                    <span className="rounded border border-slate-700/80 bg-[#101622] px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-slate-300">
-                      {actionableActiveTasks.length} open
-                    </span>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => setIsQuickDropOpen(true)}
-                    className="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-md border border-orange-400/40 bg-orange-600 px-3 py-1.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-orange-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-orange-400"
-                  >
-                    <Plus className="h-3.5 w-3.5" />
-                    <span>Quick-Drop</span>
-                  </button>
-                </header>
-
-                <section
-                  aria-label="Open tasks"
-                  className="rounded-lg border border-slate-800/90 bg-[#0b1019]/90 p-4"
-                >
-                  {isLoadingTasks ? (
-                    <div className="flex items-center justify-center py-10 text-slate-400">
-                      <Loader2 className="h-5 w-5 animate-spin text-orange-400" />
-                    </div>
-                  ) : actionableActiveTasks.length === 0 ? (
-                    <p className="py-6 text-center text-xs text-slate-400">
-                      No open tasks. Use Quick-Drop (+) to add tasks or projects.
-                    </p>
-                  ) : (
-                    <ul className="space-y-2">
-                      {actionableActiveTasks.map((task) => {
-                        const isBusy = busyTaskIds.has(task.id);
-                        return (
-                          <li
-                            key={task.id}
-                            className="flex items-center justify-between gap-3 rounded-md border border-slate-800/90 bg-[#090d15] px-3.5 py-2.5"
-                          >
-                            <div className="flex min-w-0 items-center gap-3">
-                              <input
-                                type="checkbox"
-                                checked={Boolean(task.completed)}
-                                disabled={isBusy}
-                                onChange={() => handleToggleComplete(task)}
-                                aria-label={`Complete ${task.title}`}
-                                className="ember-checkbox"
-                              />
-                              <span className="truncate text-sm text-slate-100">
-                                {task.title}
-                              </span>
-                            </div>
-
-                            <div className="flex shrink-0 items-center gap-1.5">
-                              {task.category && (
-                                <span className="hidden rounded border border-slate-800 bg-[#101622] px-1.5 py-0.5 text-[10px] text-slate-400 sm:inline">
-                                  {task.category}
-                                </span>
-                              )}
-                              <span className="rounded border border-slate-700/80 bg-[#101622] px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-slate-300">
-                                {formatDurationLabel(getTaskDuration(task))}
-                              </span>
-                            </div>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  )}
-
-                  <p className="mt-3 text-[11px] text-slate-500">
-                    Full Project grouping, Quests &amp; Weekly Prune arrive in Phases 1.5 &amp; 1.7.
-                  </p>
-                </section>
-              </div>
+              <PlanView
+                allTasks={tasks}
+                activeTasks={activeTasks}
+                completedTasks={completedTasks}
+                subtaskMetrics={subtaskMetrics}
+                categories={userSettings.categories}
+                timeZone={userSettings.timeZone}
+                isLoading={isLoadingTasks}
+                busyTaskIds={busyTaskIds}
+                onOpenQuickDrop={() => setIsQuickDropOpen(true)}
+                onToggleComplete={handleToggleComplete}
+                onAddSubtask={handleAddSubtaskInline}
+                onOpenEdit={(task, parentTask = null) =>
+                  setEditingTaskState({
+                    task,
+                    parentTask:
+                      parentTask ||
+                      (task.parentId
+                        ? tasks.find((t) => t.id === task.parentId) || null
+                        : null),
+                  })
+                }
+                onDeleteTask={handleDeleteTask}
+              />
             )}
           </div>
         </main>
@@ -1412,41 +1594,46 @@ export default function App() {
       />
 
       {isQuickDropOpen && (
-        <div
-          className="fixed inset-0 z-40 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
-          onMouseDown={(e) => {
-            if (e.target === e.currentTarget) {
+        <QuickDropModal
+          categories={userSettings.categories}
+          defaultCategory={defaultQuickDropCategory}
+          timeZone={userSettings.timeZone}
+          isSaving={isSavingTask}
+          onClose={() => {
+            if (!isSavingTask) {
               setIsQuickDropOpen(false);
             }
           }}
-        >
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="quick-drop-shell-title"
-            className="w-full max-w-md rounded-lg border border-orange-500/30 bg-[#0c1018] p-5 shadow-2xl shadow-black/80"
-          >
-            <div className="flex items-center justify-between gap-3">
-              <h2
-                id="quick-drop-shell-title"
-                className="text-sm font-semibold text-slate-100"
-              >
-                Quick-Drop
-              </h2>
-              <button
-                type="button"
-                onClick={() => setIsQuickDropOpen(false)}
-                aria-label="Close Quick-Drop"
-                className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-md border border-slate-800 bg-[#101622] text-slate-400 hover:border-slate-600 hover:text-slate-100"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <p className="mt-2 text-xs leading-relaxed text-slate-400">
-              Fast single-line task &amp; multi-line project capture lands in Phase 1.5.
-            </p>
-          </div>
-        </div>
+          onSubmit={handleCreateFromQuickDrop}
+        />
+      )}
+
+      {editingTaskState?.task && (
+        <TaskEditModal
+          key={editingTaskState.task.id}
+          task={editingTaskState.task}
+          parentTask={editingTaskState.parentTask}
+          hasSubtasks={Boolean(
+            !editingTaskState.task.parentId &&
+              (subtaskMetrics.get(editingTaskState.task.id)?.total ?? 0) > 0
+          )}
+          remainingSubtaskMinutes={
+            !editingTaskState.task.parentId
+              ? (subtaskMetrics.get(editingTaskState.task.id)
+                  ?.remainingMinutes ?? null)
+              : null
+          }
+          categories={userSettings.categories}
+          timeZone={userSettings.timeZone}
+          isSaving={isSavingTask}
+          onClose={() => {
+            if (!isSavingTask) {
+              setEditingTaskState(null);
+            }
+          }}
+          onSave={handleSaveEditedTask}
+          onDelete={handleDeleteTask}
+        />
       )}
 
       {isCampfireOpen && (

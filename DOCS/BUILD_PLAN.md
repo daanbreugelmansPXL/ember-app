@@ -72,11 +72,14 @@ Elke fase bouwt voort op de vorige en wordt pas afgevinkt (`[x]`) nadat alle acc
 **Doel:** Razendsnelle taak- en projectinvoer via één licht overlay-paneel, plus helder overzicht en bewerking in `Plan`.  
 **Belangrijkste bestanden:** `src/components/QuickDropModal.jsx` (nieuw), `src/components/PlanView.jsx` (nieuw), `src/components/TaskEditModal.jsx` (klein bewerkmodal voor bestaande taken).
 
-- [ ] `Quick-Drop` opent met automatische focus op het tekstveld; 1 regel = losse `Task`, meerdere regels via `Enter` = regel 1 wordt `Project` en regels 2..N worden concrete stappen (`subtasks`).
-- [ ] Elke stap in de multi-line lijst krijgt direct naast de regel een 1-tap mini-maatpilletje (`XS/S/M/L`).
-- [ ] **Size (`XS | S | M | L`)** heeft **geen** standaardwaarde bij nieuwe invoer en toont een subtiele highlight/validatie als nog geen maat is gekozen; **Priority** (`Low | Normal | High`) start op `Normal`; **Category** toont alle dynamische categorieën op 1 rij (laatst gekozen voorgeselecteerd); **Deadline** is optioneel (`None | Today | Tomorrow | Date`).
-- [ ] Op mobiel voegt `Enter` een nieuwe regel toe en bewaart de `Add`-knop; op desktop slaat `Ctrl+Enter` direct op. Invoer van een taak kost aantoonbaar minder dan 10 seconden.
-- [ ] `Plan` toont alle open `Projects` (inklapbaar met voortgangsindicator en resterende minuten) en losse `Tasks`, filterbaar op `Category` en status (`Active` / `Completed`), met optie om stappen toe te voegen, te bewerken of te verwijderen.
+- [x] `Quick-Drop` opent met automatische focus op het tekstveld; 1 regel = losse `Task`, meerdere regels via `Enter` = regel 1 wordt `Project` en regels 2..N worden concrete stappen (`subtasks`).
+- [x] Elke stap in de multi-line lijst krijgt direct naast de regel een 1-tap mini-maatpilletje (`XS/S/M/L`).
+- [x] **Size (`XS | S | M | L`)** heeft **geen** standaardwaarde bij nieuwe invoer en toont een subtiele highlight/validatie als nog geen maat is gekozen; **Priority** (`Low | Normal | High`) start op `Normal`; **Category** toont alle dynamische categorieën op 1 rij (laatst gekozen voorgeselecteerd); **Deadline** is optioneel (`None | Today | Tomorrow | Date`).
+- [x] Op mobiel voegt `Enter` een nieuwe regel toe en bewaart de `Add`-knop; op desktop slaat `Ctrl+Enter` direct op. Invoer van een taak kost aantoonbaar minder dan 10 seconden.
+- [x] `Plan` toont alle open `Projects` (inklapbaar met voortgangsindicator en resterende minuten) en losse `Tasks`, filterbaar op `Category` en status (`Active` / `Completed`), met optie om stappen toe te voegen, te bewerken of te verwijderen.
+
+*Gewijzigd/nieuw:* `src/utils/quickDrop.js`, `src/components/QuickDropModal.jsx`, `src/components/PlanView.jsx`, `src/components/TaskEditModal.jsx`, `src/services/firestoreTasks.js`, `src/App.jsx`.  
+*Open aandachtspunt:* Quests-overzicht en `Weekly Prune` in `Plan` komen erbij in Fase 1.7.
 
 ---
 
